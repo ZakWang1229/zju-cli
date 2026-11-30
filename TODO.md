@@ -2,12 +2,14 @@
 
 ## 为所有 RPC 命令补充参数 schema
 
-状态：待办
+状态：已完成
 
-- [ ] 为每个已注册命令声明可选/必填参数、精确类型和默认值。
+- [x] 为每个已注册命令声明参数类型；可选/必填和默认值由 handler
+      签名统一推导。
 - [x] `CommandRegistry.dispatch()` 与 `task.submit()` 共用同一个参数校验入口。
 - [x] 命令 schema 通过 `command.list` 元数据输出，便于客户端和排障使用。
-- [ ] 完成边界校验后，删除业务 Service 中重复的输入类型转换。
+- [x] 删除 task/schedule 中重复的 handler 签名绑定；参数边界统一调用
+      `validate_parameters()`。
 
 ## 可选模块插件
 

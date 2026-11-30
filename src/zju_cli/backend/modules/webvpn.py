@@ -131,7 +131,11 @@ class WebVPNModule:
         self.clients = []
         self.lock = threading.Lock()
         self.closed = False
-        daemon.command_registry.register("webvpn.status", self.status)
+        daemon.command_registry.register(
+            "webvpn.status",
+            self.status,
+            parameters_schema={},
+        )
 
     def open_client(self, mode="auto", timeout=30):
         if mode not in {"auto", "direct", "vpn"}:

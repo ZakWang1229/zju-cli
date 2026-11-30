@@ -44,9 +44,16 @@ class Daemon:
             self._attach("cc98", Cc98Module)
             seed, self.cas_seed = self.cas_seed, None
             seed.close()
-            self.command_registry.register("daemon.status", self.status)
             self.command_registry.register(
-                "command.list", self.command_registry.command_list)
+                "daemon.status",
+                self.status,
+                parameters_schema={},
+            )
+            self.command_registry.register(
+                "command.list",
+                self.command_registry.command_list,
+                parameters_schema={},
+            )
             self.courses.restore()
             self.cc98.restore()
             self.schedules.restore()

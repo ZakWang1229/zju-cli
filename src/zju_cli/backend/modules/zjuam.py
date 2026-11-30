@@ -175,7 +175,11 @@ class ZjuamModule:
         self.daemon = daemon
         self.config = config
         self.manager = auth or AuthManager(config)
-        daemon.command_registry.register("zjuam.status", self.status)
+        daemon.command_registry.register(
+            "zjuam.status",
+            self.status,
+            parameters_schema={},
+        )
 
     def new_session(self, timeout=None):
         return self.manager.new_session(timeout)

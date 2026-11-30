@@ -25,6 +25,23 @@ from zju_cli.shared.storage import output_path, staged_output
 
 logger = logging.getLogger(__name__)
 TGMEDIA = "https://tgmedia.cmc.zju.edu.cn"
+SCHEDULE_SCHEMA = {
+    "start_date": (str, type(None)),
+    "end_date": (str, type(None)),
+}
+AUDIO_DOWNLOAD_SCHEMA = {
+    "sub_id": str,
+    "course_id": str,
+    "out": str,
+    "overwrite": bool,
+    "ffmpeg_bin": (str, type(None)),
+    "timeout": (int, float, type(None)),
+}
+AUDIO_EXPORT_SCHEMA = {
+    "source_task_id": str,
+    "out": str,
+    "overwrite": bool,
+}
 
 
 def _is_login_redirect(url):
@@ -89,13 +106,24 @@ class ClassroomModule:
                 raise
             self._local.session = self.initial_session
             self._sessions.add(self.initial_session)
-        daemon.command_registry.register("schedule", self.schedule)
-        daemon.command_registry.register("classroom.schedule", self.schedule)
+        daemon.command_registry.register(
+            "schedule",
+            self.schedule,
+            parameters_schema=SCHEDULE_SCHEMA,
+        )
+        daemon.command_registry.register(
+            "classroom.schedule",
+            self.schedule,
+            parameters_schema=SCHEDULE_SCHEMA,
+        )
         daemon.tasks.register_task_handler(
             "classroom.audio.download", self.audio_download,
-            mode="job", durable=True, resumable=True, version=1)
+            mode="job", durable=True, resumable=True, version=1,
+            parameters_schema=AUDIO_DOWNLOAD_SCHEMA)
         daemon.tasks.register_task_handler(
-            "classroom.audio.export", self.audio_export, durable=True)
+            "classroom.audio.export", self.audio_export,
+            durable=True,
+            parameters_schema=AUDIO_EXPORT_SCHEMA)
 
     def _open_session(self, timeout):
         for cas_refresh in (False, True):

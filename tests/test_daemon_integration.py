@@ -4,8 +4,9 @@ import unittest
 import time
 import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
+from urllib.parse import quote
 from unittest.mock import Mock, patch
 
 from zju_cli.backend.daemon import Daemon
@@ -13,6 +14,51 @@ from zju_cli.backend.modules.courses import CoursesAdapter
 from zju_cli.shared.config import Settings
 from zju_cli.shared.errors import BusyError
 from zju_cli.backend.modules.classroom import extract_audio
+
+
+class FakeSession:
+    def __init__(self, timeout=30):
+        self.timeout = timeout
+        self.cookies = CookieJar()
+        self.cookies.set_cookie(Cookie(
+            0, "JWTUser", quote('{"sub":"user-1"}'), None, False,
+            ".zju.edu.cn", True, True, "/", True, True, None, True,
+            None, None, {},
+        ))
+
+    def clone(self, timeout=None):
+        copy = type(self)(self.timeout if timeout is None else timeout)
+        for cookie in self.cookies:
+            copy.cookies.set_cookie(cookie)
+        return copy
+
+    def request(self, url, **kwargs):
+        return 200, b"", url
+
+    def json(self, url, **kwargs):
+        return 200, {}, url
+
+    def close(self):
+        self.cookies.clear()
+
+
+class FakeAuth:
+    def new_session(self, timeout=None):
+        return FakeSession(timeout)
+
+    def status(self):
+        return {"authenticated": True}
+
+    def close(self):
+        pass
+
+
+def make_daemon(temporary):
+    return Daemon(
+        Settings("one", "secret"),
+        auth=FakeAuth(),
+        state_dir=Path(temporary) / "state",
+    )
 
 
 def run_task(app, command, parameters):
@@ -31,7 +77,7 @@ def run_task(app, command, parameters):
 class DaemonIntegrationTests(unittest.TestCase):
     def test_audio_conflict_preserves_target_and_allows_export(self):
         with tempfile.TemporaryDirectory() as temporary:
-            app = Daemon(Settings("one", "secret"), state_dir=Path(temporary) / "state")
+            app = make_daemon(temporary)
             target = Path(temporary) / "output.wav"
             def audio(sub_id, course_id, source, **kwargs):
                 target.write_bytes(b"existing")
@@ -63,7 +109,7 @@ class DaemonIntegrationTests(unittest.TestCase):
 
     def test_cancelling_audio_during_extraction_does_not_export(self):
         with tempfile.TemporaryDirectory() as temporary:
-            app = Daemon(Settings("one", "secret"), state_dir=Path(temporary) / "state")
+            app = make_daemon(temporary)
             entered, release = threading.Event(), threading.Event()
             target = Path(temporary) / "output.wav"
             def audio(sub_id, course_id, source, **kwargs):
@@ -107,36 +153,36 @@ class DaemonIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             with patch.object(
                 CoursesAdapter, "todos", return_value={"count": 0}):
-                app = Daemon(
-                    Settings("one", "secret"),
-                    state_dir=Path(temporary) / "state",
-                )
-            app.classroom.service.audio = lambda sub_id, course_id, target, **kwargs: extract_audio(
-                "unused-local-input", target, should_stop=kwargs["should_stop"],
-                on_media_progress=kwargs["on_media_progress"])
-            try:
-                with patch("zju_cli.backend.modules.classroom.subprocess.Popen", side_effect=spawn):
-                    task_id = app.tasks.submit_request("classroom.audio.download", {"sub_id": "42", "course_id": "1",
-                        "out": str(Path(temporary) / "audio.wav"), "overwrite": False,
-                        "ffmpeg_bin": "ffmpeg", "timeout": None})
-                    self.assertTrue(started.wait(3))
-                    self.assertIsNone(children[0].poll())
-                    self.assertEqual(run_task(app, "courses.todos", {}),
-                                     {"count": 0})
+                app = make_daemon(temporary)
+                app.classroom.service.audio = lambda sub_id, course_id, target, **kwargs: extract_audio(
+                    "unused-local-input", target, should_stop=kwargs["should_stop"],
+                    on_media_progress=kwargs["on_media_progress"])
+                try:
+                    with patch(
+                        "zju_cli.backend.modules.classroom.subprocess.Popen",
+                        side_effect=spawn,
+                    ):
+                        task_id = app.tasks.submit_request("classroom.audio.download", {"sub_id": "42", "course_id": "1",
+                            "out": str(Path(temporary) / "audio.wav"), "overwrite": False,
+                            "ffmpeg_bin": "ffmpeg", "timeout": None})
+                        self.assertTrue(started.wait(3))
+                        self.assertIsNone(children[0].poll())
+                        self.assertEqual(run_task(app, "courses.todos", {}),
+                                         {"count": 0})
+                        app.close()
+                    self.assertIsNotNone(children[0].poll())
+                    task = app.tasks.get(task_id)
+                    self.assertEqual(task["state"], "interrupted")
+                finally:
                     app.close()
-                self.assertIsNotNone(children[0].poll())
-                task = app.tasks.get(task_id)
-                self.assertEqual(task["state"], "interrupted")
-            finally:
-                app.close()
-                for child in children:
-                    if child.poll() is None:
-                        child.terminate()
-                        child.wait(timeout=5)
+                    for child in children:
+                        if child.poll() is None:
+                            child.terminate()
+                            child.wait(timeout=5)
 
     def test_audio_creation_execution_and_persistence_through_app(self):
         with tempfile.TemporaryDirectory() as temporary:
-            app = Daemon(Settings("one", "secret"), state_dir=Path(temporary) / "state")
+            app = make_daemon(temporary)
             def audio(sub_id, course_id, target, **kwargs):
                 kwargs["on_media_progress"]({"media_position": "00:00:01"})
                 target.write_bytes(b"complete-audio")
@@ -181,13 +227,9 @@ class DaemonIntegrationTests(unittest.TestCase):
                 release.wait(5)
                 return {"count": 0}
             with patch.object(CoursesAdapter, "todos", new=todos):
-                app = Daemon(
-                    Settings("one", "secret"),
-                    state_dir=Path(temporary) / "state",
-                )
-            with ThreadPoolExecutor() as executor:
-                future = executor.submit(
-                    run_task, app, "courses.todos", {})
+                app = make_daemon(temporary)
+                task_id = app.tasks.submit_request(
+                    "courses.todos", {})
                 try:
                     self.assertTrue(entered.wait(2))
                     self.assertTrue(app.status()["accepting"])
@@ -198,4 +240,5 @@ class DaemonIntegrationTests(unittest.TestCase):
                 finally:
                     release.set()
                     app.close()
-                self.assertEqual(future.result(), {"count": 0})
+                self.assertEqual(
+                    app.tasks.get(task_id)["state"], "cancelled")

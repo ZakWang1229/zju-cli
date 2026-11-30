@@ -19,6 +19,68 @@ from .download import Cc98DownloadService
 from .forum import Cc98ForumService
 
 
+CC98_SCHEMAS = {
+    "cc98.search": {
+        "keyword": str,
+        "offset": int,
+        "size": int,
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.posts": {
+        "id": str,
+        "offset": int,
+        "size": int,
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.hot": {
+        "range": str,
+        "offset": int,
+        "size": int,
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.new": {
+        "offset": int,
+        "size": int,
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.boards": {"webvpn_mode": (str, type(None))},
+    "cc98.board": {
+        "id": str,
+        "best": bool,
+        "offset": int,
+        "size": int,
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.user": {
+        "id": (str, type(None)),
+        "name": (str, type(None)),
+        "offset": int,
+        "size": int,
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.status": {"webvpn_mode": (str, type(None))},
+    "cc98.autosign.start": {
+        "interval": (int, float, type(None)),
+    },
+    "cc98.autosign.stop": {},
+    "cc98.autosign.status": {},
+    "cc98.autosign.history": {"date": (str, type(None))},
+    "cc98.image": {
+        "url": str,
+        "directory": (str, type(None)),
+        "filename": (str, type(None)),
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.download": {
+        "url": str,
+        "directory": (str, type(None)),
+        "filename": (str, type(None)),
+        "webvpn_mode": (str, type(None)),
+    },
+    "cc98.autosign.check": {},
+}
+
+
 def search(module, keyword, offset=0, size=20, webvpn_mode=None):
     return module.forum_service.search(
         keyword, offset, size, webvpn_mode
@@ -141,6 +203,7 @@ def register_commands(module):
             handler,
             mode="request",
             serial_group="cc98",
+            parameters_schema=CC98_SCHEMAS[name],
         )
     for name, handler in {
         "cc98.image": partial(image, module),
@@ -152,6 +215,7 @@ def register_commands(module):
             mode="job",
             durable=True,
             serial_group="cc98",
+            parameters_schema=CC98_SCHEMAS[name],
         )
     task_registrar(
         "cc98.autosign.check",
@@ -160,6 +224,7 @@ def register_commands(module):
         durable=True,
         resumable=True,
         serial_group="cc98.autosign.check",
+        parameters_schema=CC98_SCHEMAS["cc98.autosign.check"],
     )
 
 

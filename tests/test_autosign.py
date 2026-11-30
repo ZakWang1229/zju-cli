@@ -59,10 +59,15 @@ class AutosignClientTests(unittest.TestCase):
         self.sessions = Mock(side_effect=[self.first, self.second])
         self.adapter = Mock()
         self.adapter.activities.return_value = []
+        adapter_patch = patch(
+            "zju_cli.backend.modules.courses.autosign.AutosignAdapter",
+            return_value=self.adapter,
+        )
+        adapter_patch.start()
+        self.addCleanup(adapter_patch.stop)
         self.client = AutosignClient(
             self.sessions,
             30,
-            adapter_factory=lambda session, check: self.adapter,
         )
 
     def test_rounds_reuse_private_session(self):
@@ -72,7 +77,7 @@ class AutosignClientTests(unittest.TestCase):
         self.first.close.assert_not_called()
 
     def test_expiration_discards_session_and_discovery_refreshes_once(self):
-        self.adapter.activities.side_effect = [SessionExpired("expired"), [], []]
+        self.adapter.rollcalls.side_effect = [SessionExpired("expired"), [], []]
         with self.assertRaises(SessionExpired):
             self.client.activities()
         self.first.close.assert_called_once_with()
@@ -82,10 +87,10 @@ class AutosignClientTests(unittest.TestCase):
         self.assertIs(self.client._session, self.second)
 
     def test_expired_write_is_not_replayed(self):
-        self.adapter.number.side_effect = SessionExpired("expired")
+        self.adapter.sign_number.side_effect = SessionExpired("expired")
         with self.assertRaises(SessionExpired):
             self.client.number("1", "1234")
-        self.adapter.number.assert_called_once_with("1", "1234")
+        self.adapter.sign_number.assert_called_once_with("1", "1234")
         self.assertIsNone(self.client._session)
 
     def test_close_releases_private_session(self):

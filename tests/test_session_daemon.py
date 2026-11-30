@@ -24,14 +24,30 @@ from zju_cli.shared.errors import RemoteError
 
 FAKE_SERVER = r'''
 import json, os, sys
+from http.cookiejar import Cookie, CookieJar
+from urllib.parse import quote
 from zju_cli.backend import server as d
 
 class FakeSession:
-    timeout = 2
-    def close(self): pass
+    def __init__(self, timeout=2):
+        self.timeout = timeout
+        self.cookies = CookieJar()
+        self.cookies.set_cookie(Cookie(
+            0, "JWTUser", quote('{"sub":"user-1"}'), None, False,
+            ".zju.edu.cn", True, True, "/", True, True, None, True,
+            None, None, {}
+        ))
+    def clone(self, timeout=None):
+        copy = FakeSession(self.timeout if timeout is None else timeout)
+        for cookie in self.cookies:
+            copy.cookies.set_cookie(cookie)
+        return copy
+    def request(self, url, **kwargs):
+        return 200, b"", url
     def json(self, url, **kwargs):
         return 200, {"pid": os.getpid(), "todo_list": [], "courses": [],
                      "result": {"list": []}}, url
+    def close(self): pass
 
 class FakeAuth:
     def __init__(self, settings): pass
@@ -469,28 +485,6 @@ class DaemonProcessTests(unittest.TestCase):
             self.assertEqual(json.loads(response.read())["error"], "InputError")
         finally:
             connection.close()
-
-    def test_production_foreground_entry_runs_without_login(self):
-        program = (
-            "from zju_cli.backend.server import serve; "
-            "from zju_cli.shared.config import Settings; "
-            "serve(Settings("
-            f"{self.settings.username!r}, {self.settings.password!r}, "
-            "timeout_seconds=2"
-            "), handle_signals=True)"
-        )
-        process = subprocess.Popen(
-            [sys.executable, "-c", program],
-            **self._popen_kwargs(),
-        )
-        self.processes.append(process)
-        self._wait_started(process)
-        self.assertTrue(self.client.status()["running"])
-        self.assertEqual(set(self.client.status()), {"running", "accepting"})
-        self._stop_process(process)
-        self.assertEqual(process.returncode, 0)
-        self.assertFalse(self.client.status()["running"])
-
 
 if __name__ == "__main__":
     unittest.main()

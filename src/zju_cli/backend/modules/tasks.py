@@ -25,6 +25,23 @@ from zju_cli.backend.command_registry import (
 logger = logging.getLogger(__name__)
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 current_task = ContextVar("zju_current_task", default=None)
+TASK_SCHEMAS = {
+    "submit": {
+        "command": str,
+        "parameters": dict,
+        "durable": (bool, type(None)),
+        "deadline": (int, float, type(None)),
+        "artifact_root": (str, type(None)),
+    },
+    "get": {"task_id": str},
+    "list": {
+        "command": (str, type(None)),
+        "state": (str, type(None)),
+        "limit": int,
+    },
+    "cancel": {"task_id": str},
+    "resume": {"task_id": str},
+}
 
 
 class Interrupted(Exception):
@@ -171,7 +188,11 @@ class TasksModule:
             self.root.chmod(0o700)
             self.database.chmod(0o600)
         for name in ("submit", "get", "list", "cancel", "resume"):
-            daemon.command_registry.register("task." + name, getattr(self, name))
+            daemon.command_registry.register(
+                "task." + name,
+                getattr(self, name),
+                parameters_schema=TASK_SCHEMAS[name],
+            )
 
     def _save(self, row):
         if row["durable"]:
@@ -223,7 +244,12 @@ class TasksModule:
             )
             return {"task_id": task_id}
 
-        self.daemon.command_registry.register(name, enqueue, **options)
+        self.daemon.command_registry.register(
+            name,
+            enqueue,
+            parameter_target=handler,
+            **options,
+        )
 
     def handler_for(self, command):
         return self._handlers.get(command, command.handler)
@@ -252,7 +278,9 @@ class TasksModule:
         try:
             parameters = json.loads(json.dumps(parameters, allow_nan=False))
             validate_parameters(spec, parameters)
-            inspect.signature(spec.handler).bind(**parameters)
+            if not spec.parameters_declared:
+                inspect.signature(spec.parameter_target).bind(
+                    **parameters)
         except (TypeError, ValueError) as exc:
             raise InputError("Invalid task parameters") from exc
         if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):

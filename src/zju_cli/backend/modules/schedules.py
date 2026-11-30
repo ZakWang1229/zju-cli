@@ -1,8 +1,8 @@
 """Persistent fixed-delay plans; each round is a task in the shared queue."""
 from contextlib import closing
 from copy import deepcopy
-import json
 import inspect
+import json
 import logging
 import math
 import sqlite3
@@ -10,10 +10,24 @@ import threading
 import time
 import uuid
 
+from zju_cli.backend.command_registry import validate_parameters
 from zju_cli.shared.errors import BusyError, InputError
 from zju_cli.backend.modules.tasks import TERMINAL
 
 logger = logging.getLogger(__name__)
+SCHEDULE_SCHEMAS = {
+    "create": {
+        "command": str,
+        "parameters": dict,
+        "interval": (int, float),
+        "enabled": bool,
+    },
+    "get": {"schedule_id": str},
+    "list": {},
+    "enable": {"schedule_id": str},
+    "disable": {"schedule_id": str},
+    "delete": {"schedule_id": str},
+}
 
 
 class SchedulesModule:
@@ -31,7 +45,11 @@ class SchedulesModule:
                 if row.get("username") == config.username:
                     self._rows[key] = row
         for name in ("create", "get", "list", "enable", "disable", "delete"):
-            daemon.command_registry.register("schedule." + name, getattr(self, name))
+            daemon.command_registry.register(
+                "schedule." + name,
+                getattr(self, name),
+                parameters_schema=SCHEDULE_SCHEMAS[name],
+            )
 
     def _save(self, row):
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
@@ -65,9 +83,10 @@ class SchedulesModule:
         if not isinstance(parameters, dict) or any(key in parameters for key in spec.transient_fields):
             raise InputError("Schedule parameters contain transient fields")
         try:
-            inspect.signature(self.daemon.tasks.handler_for(spec)).bind(
-                **parameters
-            )
+            validate_parameters(spec, parameters)
+            if not spec.parameters_declared:
+                inspect.signature(spec.parameter_target).bind(
+                    **parameters)
             parameters = json.loads(json.dumps(parameters, allow_nan=False))
         except (ValueError, TypeError) as exc:
             raise InputError("Invalid schedule parameters") from exc
@@ -169,9 +188,10 @@ class SchedulesModule:
             raise InputError("Schedule command does not exist")
         parameters = {} if parameters is None else parameters
         try:
-            inspect.signature(self.daemon.tasks.handler_for(spec)).bind(
-                **parameters
-            )
+            validate_parameters(spec, parameters)
+            if not spec.parameters_declared:
+                inspect.signature(spec.parameter_target).bind(
+                    **parameters)
             parameters = json.loads(json.dumps(parameters, allow_nan=False))
         except (ValueError, TypeError) as exc:
             raise InputError("Invalid schedule parameters") from exc

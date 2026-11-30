@@ -28,7 +28,7 @@ register(name, handler, *, mode="request", durable=False,
          transient_fields=(), parameters_schema=None)
 ```
 
-name 唯一；执行 handler(**parameters)。mode 决定默认等待或返回任务 ID；durable 决定持久化；resumable 与 version 限制恢复；serial_group 限制同组并发；transient_fields 只保存在内存。parameters_schema 将参数名映射到允许的 Python 类型或类型元组；dispatch 与 task.submit 在执行 handler 前按精确类型校验并拒绝未知字段。需要异步执行的命令在注册 handler 时自行接入 tasks，不区分内部命令与外部命令。
+name 唯一；执行 handler(**parameters)。mode 决定默认等待或返回任务 ID；durable 决定持久化；resumable 与 version 限制恢复；serial_group 限制同组并发；transient_fields 只保存在内存。每个命令显式声明 parameters_schema，将参数名映射到允许的 Python 类型或类型元组；dispatch、task.submit 和 schedule.create 共用校验入口，拒绝未知字段、缺失必填参数和类型不匹配。参数是否必填及默认值从实际 handler 签名推导，并在 command.list 元数据中同时输出类型、required 和 default。需要异步执行的命令在注册 handler 时自行接入 tasks，不区分内部命令与外部命令。
 
 控制接口：daemon.status、command.list。CLI 只提供前台 `daemon run` 和只读 `daemon status`，不提供 start、restart、stop、autostart 或跨进程 stop action。启动顺序：绑定本机端口 → tasks/schedules → zjuam/webvpn → 业务模块 → 恢复记录 → 接收请求；端口占用在模块初始化前失败。关闭顺序：停止接收和调度 → 通知任务退出及回收外部工具 → 等待退出 → 逆序关闭模块 → 清理日志 handler。
 

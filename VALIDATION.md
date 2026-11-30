@@ -2,6 +2,9 @@
 
 ## 可选模块插件迁移
 
+- 全部核心 RPC 命令显式声明参数类型；required/default 从实际 handler
+  签名推导，并出现在 `command.list` 元数据中。dispatch、task.submit 和
+  schedule.create 共用同一参数校验入口。
 - 核心包通过 `zju_cli.plugins` entry point 发现插件；插件提供
   `create_module(daemon, config)`、`register_cli(commands, shared)` 与
   `handle_cli(args)`，真实写入确认通过可选的 `confirm_write(args)` 参与。
@@ -9,6 +12,8 @@
 - 私有插件包含独立 `pyproject.toml`、entry point、CLI、后台模块和专用测试。
 - 私有插件定向回归 58 项通过，覆盖 CLI、任务元数据、会话刷新、签到/签退流程、
   写后读回、丢响应不重提和版本检查。
+- 公开完整回归 178 项通过（1 项 POSIX 权限检查在 Windows 跳过），覆盖参数
+  schema、auth、autosign、daemon 架构、任务/调度和真实进程集成。
 
 ## CC98 站点包重构（2026-11-28）
 

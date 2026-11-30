@@ -637,7 +637,7 @@ class AutosignCoordinator:
             "title": str(row.get("title") or "")[:200],
             "type": "radar" if row.get("is_radar") else "number" if row.get("is_number") else "unknown",
             "discovered_at": self.clock(), "state": "discovered"}
-        if completed(row):
+        if rollcall_completed(row):
             source = "tool" if record["state"] in {"processing", "pending_verification"} else "platform_existing"
             self._transition(record,"success",source=source)
             return

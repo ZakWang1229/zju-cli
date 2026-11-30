@@ -143,7 +143,7 @@ class ServiceTests(unittest.TestCase):
             (200, {"message": "done"}, final),
             (200, {"list": [{"id": 100, "is_draft": False}]}, final),
         ]
-        with tempfile.TemporaryDirectory() as directory, patch("zju_cli.backend.modules.courses.adapter.httpx.put") as uploader:
+        with tempfile.TemporaryDirectory() as directory, patch("zju_cli.backend.modules.courses.homework.httpx.put") as uploader:
             source = Path(directory) / "answer.txt"
             source.write_text("answer", encoding="utf-8")
             result = self.courses.submit("42", source)
@@ -157,7 +157,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_signed_upload_rejects_redirect_without_leaking_url(self):
         response = Mock(is_success=False, status_code=307)
-        with patch("zju_cli.backend.modules.courses.adapter.httpx.put", return_value=response):
+        with patch("zju_cli.backend.modules.courses.homework.httpx.put", return_value=response):
             with self.assertRaises(RemoteError) as raised:
                 HomeworkAdapter(Mock()).upload_content(
                     {"upload_url": "https://storage.example/file?signature=secret"},
@@ -174,7 +174,7 @@ class ServiceTests(unittest.TestCase):
             (201, {"id": 10, "upload_url": "https://upload.example/file"}, final),
             RemoteError("timeout"),
         ]
-        with tempfile.TemporaryDirectory() as directory, patch("zju_cli.backend.modules.courses.adapter.httpx.put"):
+        with tempfile.TemporaryDirectory() as directory, patch("zju_cli.backend.modules.courses.homework.httpx.put"):
             source = Path(directory) / "answer.txt"
             source.write_text("answer")
             with self.assertRaisesRegex(RemoteError, "check the assignment state"):

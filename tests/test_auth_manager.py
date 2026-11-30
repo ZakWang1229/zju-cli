@@ -31,13 +31,16 @@ class AuthManagerTests(unittest.TestCase):
                 self.cookies.set_cookie(cookie(".zju.edu.cn"))
                 raise URLError("offline")
 
+        session = FakeHttp(30)
         manager = AuthManager(
-            Settings("student", "password"), session_factory=FakeHttp)
+            Settings("student", "password"),
+            session_factory=lambda timeout: session,
+        )
         with self.assertRaises(AuthenticationError):
             manager.new_session()
-        self.assertEqual(manager.cookies, [])
+        self.assertEqual(list(session.cookies), [])
 
-    def test_new_sessions_only_receive_cas_cookies(self):
+    def test_new_sessions_receive_independent_cas_cookies(self):
         sessions = []
         posts = []
         class FakeHttp(CasHttpSession):
@@ -60,10 +63,10 @@ class AuthManagerTests(unittest.TestCase):
         first = manager.new_session()
         second = manager.new_session()
         first.cookies.set_cookie(cookie("courses.zju.edu.cn", name="site"))
-        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(posts), 2)
         self.assertEqual(len({id(s.cookies) for s in (first, second)}), 2)
-        self.assertEqual([c.name for c in manager.cookies], ["CASTGC"])
-        self.assertNotIn("site", [c.name for c in manager.cookies])
+        self.assertEqual([c.name for c in first.cookies], ["CASTGC", "site"])
+        self.assertEqual([c.name for c in second.cookies], ["CASTGC"])
         self.assertNotIn("site", [c.name for c in second.cookies])
 
     def test_domain_and_path_matching(self):
@@ -88,14 +91,29 @@ class AuthManagerTests(unittest.TestCase):
             first = manager.new_session()
             second = manager.new_session()
         self.assertIsNot(first.cookies, second.cookies)
-        self.assertEqual([c.name for c in manager.cookies], ["CASTGC"])
-        self.assertEqual(len(jars), 1)
+        self.assertEqual(len(jars), 2)
+        self.assertEqual(
+            [[c.name for c in jar] for jar in jars],
+            [["CASTGC", "site"], ["CASTGC", "site"]],
+        )
 
     def test_only_authentication_failure_has_cooldown(self):
         now = [0]
-        manager = AuthManager(Settings("student", "password"), clock=lambda: now[0])
-        with patch("zju_cli.backend.modules.zjuam.CasAuth.login", side_effect=[RemoteError("network"),
-                AuthenticationError("credentials"), CasHttpSession()]) as authenticate:
+        class FakeHttp(CasHttpSession):
+            def __init__(self, timeout):
+                super().__init__(timeout)
+                self.cookies.set_cookie(cookie(".zju.edu.cn"))
+
+        manager = AuthManager(
+            Settings("student", "password"),
+            clock=lambda: now[0],
+            session_factory=FakeHttp,
+        )
+        with patch("zju_cli.backend.modules.zjuam.CasAuth.login", side_effect=[
+                RemoteError("network"),
+                AuthenticationError("credentials"),
+                None,
+            ]) as authenticate:
             with self.assertRaises(RemoteError):
                 manager.new_session()
             with self.assertRaises(AuthenticationError):

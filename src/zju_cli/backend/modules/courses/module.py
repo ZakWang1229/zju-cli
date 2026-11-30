@@ -11,6 +11,53 @@ from .homework import HomeworkService
 from .materials import MaterialsService
 
 
+COURSES_SCHEMAS = {
+    "courses.todos": {},
+    "courses.list": {
+        "keyword": str,
+        "statuses": (list, type(None)),
+    },
+    "courses.homework.list": {
+        "course_id": str,
+        "include_submission": bool,
+    },
+    "courses.homework.submit": {
+        "activity_id": str,
+        "file_path": str,
+        "comment": str,
+    },
+    "courses.homework.retract": {"activity_id": str},
+    "courses.materials.list": {"course_id": str},
+    "courses.materials.download": {
+        "course_id": str,
+        "out": str,
+        "file_ids": (list, type(None)),
+        "overwrite": bool,
+    },
+    "courses.materials.sync": {
+        "course_id": str,
+        "out": str,
+        "file_ids": (list, type(None)),
+        "overwrite": bool,
+    },
+    "courses.autosign.start": {
+        "settings": (dict, type(None)),
+        "interval": (int, float, type(None)),
+        "config": (dict, type(None)),
+    },
+    "courses.autosign.stop": {},
+    "courses.autosign.status": {},
+    "courses.autosign.list": {},
+    "courses.autosign.discover": {},
+    "courses.autosign.history": {"date": (str, type(None))},
+    "courses.autosign.answer": {
+        "activity_id": str,
+        "code": str,
+    },
+    "courses.autosign.check": {},
+}
+
+
 def todos(module):
     return module._read(
         lambda session: CoursesAdapter(session).todos())
@@ -46,21 +93,32 @@ def register_commands(module):
             "courses.homework.retract",
             "courses.autosign.start",
         }:
-            task_registrar(name, handler, durable=True)
+            task_registrar(
+                name,
+                handler,
+                durable=True,
+                parameters_schema=COURSES_SCHEMAS[name],
+            )
         else:
-            registrar(name, handler)
+            registrar(
+                name,
+                handler,
+                parameters_schema=COURSES_SCHEMAS[name],
+            )
 
     daemon.tasks.register_task_handler(
         "courses.materials.download",
         module.materials_service.transfer,
         mode="job",
         durable=True,
+        parameters_schema=COURSES_SCHEMAS["courses.materials.download"],
     )
     daemon.tasks.register_task_handler(
         "courses.materials.sync",
         partial(module.materials_service.transfer, sync=True),
         mode="job",
         durable=True,
+        parameters_schema=COURSES_SCHEMAS["courses.materials.sync"],
     )
     daemon.tasks.register_task_handler(
         "courses.autosign.answer",
@@ -68,6 +126,7 @@ def register_commands(module):
         durable=True,
         transient_fields=("code",),
         serial_group="courses.autosign.answer",
+        parameters_schema=COURSES_SCHEMAS["courses.autosign.answer"],
     )
     daemon.tasks.register_task_handler(
         "courses.autosign.check",
@@ -76,6 +135,7 @@ def register_commands(module):
         durable=True,
         resumable=True,
         serial_group="courses.autosign.check",
+        parameters_schema=COURSES_SCHEMAS["courses.autosign.check"],
     )
 
 
