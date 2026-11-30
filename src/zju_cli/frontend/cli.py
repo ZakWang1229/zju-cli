@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
 import json
 import math
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -11,10 +15,178 @@ from pathlib import Path
 from zju_cli import __version__
 from zju_cli.shared.config import Settings
 from zju_cli.shared.errors import InputError, ZjuError
-from zju_cli.frontend.output import emit, log
 from zju_cli.frontend.remote_service import RemoteService
+from zju_cli.shared.plugins import discover_plugins
 from zju_cli.shared.storage import default_data_dir
 from zju_cli.frontend.rpc import DaemonClient
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    value: dict
+    renderer: Callable[[dict], None]
+    exit_code: int | None = None
+
+
+def command_result(value, renderer, *, exit_code=None):
+    return CommandResult(value, renderer, exit_code)
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _cell(value) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return str(value).replace("\n", " ").replace("\t", " ")
+
+
+def _warnings(value):
+    for warning in value.get("warnings", []):
+        log(f"提示：{warning}")
+
+
+def render_mapping(value):
+    for key, item in value.items():
+        if key != "warnings":
+            print(f"{key}: {_cell(item)}")
+    _warnings(value)
+
+
+def _render_table(rows, columns, *, heading=None):
+    if heading:
+        print(heading)
+    print(f"共 {len(rows)} 条")
+    print("\t".join(label for _, label in columns))
+    for row in rows:
+        print("\t".join(_cell(row.get(key)) for key, _ in columns))
+
+
+def render_todos(value):
+    _render_table(value.get("todos", []), [
+        ("id", "ID"),
+        ("deadline", "截止日期"),
+        ("course_name", "课程"),
+        ("title", "待办"),
+    ])
+    _warnings(value)
+
+
+def render_homework(value):
+    _render_table(value.get("homeworks", []), [
+        ("activity_id", "ID"),
+        ("deadline", "截止日期"),
+        ("submitted", "已交"),
+        ("score", "得分"),
+        ("title", "作业"),
+    ])
+    _warnings(value)
+
+
+def render_courses(value):
+    _render_table(value.get("courses", []), [
+        ("id", "ID"),
+        ("name", "课程"),
+        ("teachers", "教师"),
+        ("semester", "学期"),
+    ])
+    _warnings(value)
+
+
+def render_schedule(value):
+    _render_table(value.get("courses", []), [
+        ("sub_id", "节次 ID"),
+        ("start_at", "开始时间"),
+        ("course_title", "课程"),
+        ("status_label", "状态"),
+    ], heading=f"日期：{value.get('range', '-')}")
+    _warnings(value)
+
+
+def render_tasks(value):
+    rows = value.get("tasks", [value] if "id" in value else [])
+    _render_table(rows, [
+        ("id", "任务 ID"),
+        ("command", "命令"),
+        ("state", "状态"),
+        ("stage", "阶段"),
+        ("error", "错误"),
+    ])
+    _warnings(value)
+
+
+def render_schedules(value):
+    rows = value.get("schedules", [value] if "id" in value else [])
+    _render_table(rows, [
+        ("id", "计划 ID"),
+        ("command", "命令"),
+        ("enabled", "启用"),
+        ("interval", "间隔秒"),
+        ("current_task_id", "当前任务"),
+        ("error", "错误"),
+    ])
+    _warnings(value)
+
+
+def render_audio_jobs(value):
+    rows = value.get("jobs", [value] if "job_id" in value else [])
+    _render_table(rows, [
+        ("job_id", "任务 ID"),
+        ("status", "状态"),
+        ("course_id", "课程 ID"),
+        ("sub_id", "节次 ID"),
+        ("output_path", "输出文件"),
+    ])
+    _warnings(value)
+
+
+def render_autosign_activities(value):
+    _render_table(value.get("activities", []), [
+        ("activity_id", "活动 ID"),
+        ("course", "课程"),
+        ("title", "签到"),
+        ("state", "状态"),
+        ("source", "来源"),
+    ])
+    _warnings(value)
+
+
+def render_autosign_history(value):
+    print(f"本次后台检查轮数：{value.get('query_count', 0)}")
+    _render_table(value.get("events", []), [
+        ("confirmed_at", "确认时间"),
+        ("course", "课程"),
+        ("title", "签到"),
+        ("final_status", "状态"),
+        ("source", "来源"),
+    ])
+    _warnings(value)
+
+
+def render_command_list(value):
+    commands = value.get("commands", [])
+    print(f"共 {len(commands)} 个命令")
+    for name in commands:
+        metadata = value.get("metadata", {}).get(name, {})
+        print(f"{name}\t{metadata.get('mode', '-')}\t{metadata.get('version', '-')}")
+    _warnings(value)
+
+
+def _exit_code(value) -> int:
+    if not isinstance(value, dict):
+        return 0
+    if value.get("output_error"):
+        return 5
+    if value.get("wait_timed_out"):
+        return 7
+    if value.get("ok") is False:
+        return 4
+    if value.get("state", value.get("status")) in {"failed", "cancelled", "interrupted"}:
+        return 4
+    return 0
 
 
 def common_options(parser, *, root=False):
@@ -22,7 +194,12 @@ def common_options(parser, *, root=False):
     parser.add_argument("--json", action="store_true", default=default, help="输出 JSON")
     parser.add_argument("--quiet", action="store_true", default=default, help="隐藏进度日志")
     parser.add_argument("--config", type=Path, default=default, help="指定 .env 配置文件")
-    parser.add_argument("--http-timeout", type=float, default=default, help="单次 HTTP 请求超时（秒，默认 30）")
+    parser.add_argument(
+        "--http-timeout",
+        type=float,
+        default=default,
+        help="RPC 连接超时；daemon run 时作为后台请求配置（秒，默认 30）",
+    )
     parser.add_argument("--data-dir", type=Path, default=default,
                         help="任务产物目录；不改变后台状态库位置")
 
@@ -35,8 +212,7 @@ def parser() -> argparse.ArgumentParser:
     common_options(shared)
     commands = root.add_subparsers(dest="command", required=True)
     session = commands.add_parser("daemon", aliases=["session"], parents=[shared], help="统一后台管理")
-    session.add_argument("session_command", choices=["status", "start", "restart", "stop", "run", "autostart"])
-    session.add_argument("autostart_action", nargs="?", choices=["enable", "disable", "status"], default="status")
+    session.add_argument("session_command", choices=["status", "run"])
     task = commands.add_parser("task", parents=[shared], help="后台任务管理")
     task_commands = task.add_subparsers(dest="task_command", required=True)
     task_submit = task_commands.add_parser("submit", parents=[shared])
@@ -98,6 +274,44 @@ def parser() -> argparse.ArgumentParser:
             item.add_argument("url")
             item.add_argument("--dir", dest="directory", type=Path)
             item.add_argument("--filename")
+    cc98_autosign = cc98_commands.add_parser(
+        "autosign", parents=[shared],
+        help="CC98 每日自动签到",
+    )
+    cc98_autosign_commands = cc98_autosign.add_subparsers(
+        dest="cc98_autosign_command", required=True
+    )
+    cc98_autosign_start = cc98_autosign_commands.add_parser(
+        "start", parents=[shared]
+    )
+    cc98_autosign_start.add_argument(
+        "--interval", type=float,
+        help="未签到时重试检查间隔（秒，默认 3600）",
+    )
+    cc98_autosign_start.add_argument(
+        "--yes", action="store_true",
+        help="确认启用后续真实签到写入",
+    )
+    cc98_autosign_check = cc98_autosign_commands.add_parser(
+        "check", parents=[shared],
+        help="立即检查并签到一次",
+    )
+    cc98_autosign_check.add_argument(
+        "--yes", action="store_true",
+        help="确认执行真实签到写入",
+    )
+    cc98_autosign_commands.add_parser(
+        "stop", parents=[shared]
+    )
+    cc98_autosign_commands.add_parser(
+        "status", parents=[shared]
+    )
+    cc98_autosign_history = cc98_autosign_commands.add_parser(
+        "history", parents=[shared]
+    )
+    cc98_autosign_history.add_argument(
+        "--date", help="按北京时间 YYYY-MM-DD 筛选"
+    )
     command_root = commands.add_parser("command", parents=[shared], help="后台命令注册表")
     command_root.add_subparsers(dest="command_action", required=True).add_parser("list", parents=[shared])
     for name in ("zjuam", "webvpn"):
@@ -161,27 +375,37 @@ def parser() -> argparse.ArgumentParser:
         elif action == "result":
             job_parser.add_argument("--out", type=Path, help="导出已完成音频，无需重新下载")
             job_parser.add_argument("--overwrite", action="store_true")
+    for plugin in discover_plugins():
+        plugin.register_cli(commands, shared)
     return root
 
 
 def validate_wait_timeout(timeout):
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
-        raise InputError("--wait-timeout 必须是有限的正数")
+        raise InputError("--wait-timeout must be a finite positive number")
 
 
-def wait_daemon_task(client, task_id, *, wait_timeout=None):
+def wait_daemon_task(client, task_id, *, wait_timeout=None, renderer=render_mapping):
     validate_wait_timeout(wait_timeout)
     started = time.monotonic()
     while True:
-        row = client.call({"action": "command", "command": "task.get", "parameters": {"task_id": task_id},
-                           "username": client.settings.username}, start=False)
+        row = client.call({
+            "command": "task.get",
+            "parameters": {"task_id": task_id},
+        })
         if row["state"] == "succeeded":
             result = {"job_id": task_id, "task_id": task_id, **(row["result"] or {})}
-            return result, 5 if result.get("output_error") else 0
+            return command_result(result, renderer, exit_code=_exit_code(result))
         if row["state"] in {"failed", "cancelled", "interrupted"}:
-            return row, (row.get("error") or {}).get("exit_code", 4)
+            return command_result(
+                row, renderer, exit_code=(row.get("error") or {}).get("exit_code", 4)
+            )
         if wait_timeout is not None and time.monotonic() - started >= wait_timeout:
-            return {"task_id": task_id, "job_id": task_id, "wait_timed_out": True}, 7
+            return command_result(
+                {"task_id": task_id, "job_id": task_id, "wait_timed_out": True},
+                renderer,
+                exit_code=7,
+            )
         time.sleep(0.1)
 
 
@@ -195,15 +419,15 @@ def run_audio(args):
         if os.path.dirname(binary):
             binary = str(Path(binary).expanduser().resolve())
         client = DaemonClient(settings)
-        submitted = client.call({"action": "submit", "command": "classroom.audio.download",
-            "artifact_root": str(store_root), "username": settings.username,
+        submitted = client.call({"command": "classroom.audio.download",
+            "artifact_root": str(store_root),
             "timeout": settings.timeout_seconds,
             "parameters": {"sub_id": args.sub_id, "course_id": args.course_id,
                 "out": str(args.out.expanduser().resolve()), "overwrite": args.overwrite,
                 "ffmpeg_bin": binary, "timeout": args.timeout}})
         result = {"task_id": submitted["task_id"], "job_id": submitted["task_id"]}
         if args.audio_command == "submit" or args.detach:
-            return result
+            return command_result(result, render_mapping)
         if not args.quiet:
             log(f"job_id={result['job_id']}；Ctrl-C 仅停止等待，后台任务继续")
         return wait_daemon_task(client, result["task_id"], wait_timeout=args.wait_timeout)
@@ -212,80 +436,129 @@ def run_audio(args):
 
     if args.job_command == "list":
         if not 1 <= args.limit <= 1000:
-            raise InputError("--limit 必须在 1 到 1000 之间")
+            raise InputError("--limit must be between 1 and 1000")
         rows = [audio_summary(row) for row in current]
-        return {"jobs": sorted(rows, key=lambda row: row["created_at"], reverse=True)[:args.limit]}
+        return command_result(
+            {"jobs": sorted(rows, key=lambda row: row["created_at"], reverse=True)[:args.limit]},
+            render_audio_jobs,
+        )
 
     task_rows = [row for row in current if row["id"] == args.job_id]
     if not task_rows:
-        raise InputError("任务不存在")
+        raise InputError("Task not found")
     task = task_rows[0]
 
     if args.job_command == "status":
-        return audio_summary(task), 0
+        return command_result(audio_summary(task), render_mapping, exit_code=0)
     if args.job_command == "wait":
         if task["state"] == "succeeded":
             result = {"job_id": args.job_id, "task_id": args.job_id, **(task["result"] or {})}
-            return result, 5 if result.get("output_error") else 0
+            return command_result(result, render_mapping, exit_code=_exit_code(result))
         if task["state"] in {"failed", "cancelled", "interrupted"}:
-            return audio_summary(task), (task.get("error") or {}).get("exit_code", 4)
+            return command_result(
+                audio_summary(task),
+                render_mapping,
+                exit_code=(task.get("error") or {}).get("exit_code", 4),
+            )
         settings = Settings(task["username"], "")
         return wait_daemon_task(DaemonClient(settings), args.job_id, wait_timeout=args.wait_timeout)
     if args.job_command == "result":
         if args.out is None:
             if task["state"] != "succeeded":
-                raise InputError("任务没有完整结果")
-            return {"job_id": args.job_id, "task_id": args.job_id, **(task["result"] or {})}
+                raise InputError("Task has no complete result")
+            return command_result(
+                {"job_id": args.job_id, "task_id": args.job_id, **(task["result"] or {})},
+                render_mapping,
+            )
         settings = Settings.load(args.config, args.http_timeout)
-        return DaemonClient(settings).execute("classroom.audio.export", {
+        value = DaemonClient(settings).execute("classroom.audio.export", {
             "source_task_id": args.job_id,
             "out": str(args.out.expanduser().resolve()),
             "overwrite": args.overwrite,
         })
+        return command_result(value, render_mapping)
 
     if args.job_command == "resume":
         settings = Settings.load(args.config, args.http_timeout)
         client = DaemonClient(settings)
-        result = client.call({"action": "command", "command": "task.resume",
-            "parameters": {"task_id": args.job_id},
-            "username": settings.username})
+        result = client.call({"command": "task.resume",
+            "parameters": {"task_id": args.job_id}})
         adopted = read_tasks(task_id=args.job_id, command="classroom.audio.download")
         summary = audio_summary(adopted[0]) if adopted else {
             "task_id": result, "job_id": result}
-        return summary, 0
+        return command_result(summary, render_mapping, exit_code=0)
     settings = Settings.load(args.config, args.http_timeout)
     client = DaemonClient(settings)
-    result = client.call({"action": "command", "command": "task.cancel",
-        "parameters": {"task_id": args.job_id},
-        "username": settings.username}, start=False)
-    return audio_summary(result), 0
+    result = client.call({"command": "task.cancel",
+        "parameters": {"task_id": args.job_id}})
+    return command_result(audio_summary(result), render_mapping, exit_code=0)
 
 
 def confirm_write(args):
-    if args.command in {"task", "schedules"} and getattr(args, "target_command", None) in {
-            "submit_homework", "retract_homework", "courses.homework.submit", "courses.homework.retract"}:
+    for plugin in discover_plugins():
+        plugin_confirm = getattr(plugin, "confirm_write", None)
+        if callable(plugin_confirm) and plugin_confirm(args):
+            return
+    write_commands = {
+        "submit_homework", "retract_homework", "courses.homework.submit",
+        "courses.homework.retract",
+        "cc98.autosign.start", "cc98.autosign.check",
+    }
+    if args.command in {"task", "schedules"} and getattr(args, "target_command", None) in write_commands:
         if getattr(args, "yes", False):
             return
         if not sys.stdin.isatty():
-            raise InputError("非交互式作业写入必须显式传入 --yes")
-        print("确认执行作业写入任务或计划？[y/N] ", file=sys.stderr, end="", flush=True)
+            raise InputError(
+                "Pass --yes explicitly to perform a real write in non-interactive mode"
+            )
+        print("确认执行真实写入任务或计划？[y/N] ", file=sys.stderr, end="", flush=True)
         if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
-            raise InputError("操作已取消")
+            raise InputError("Operation cancelled")
+        return
+    if (
+        args.command == "cc98"
+        and args.cc98_command == "autosign"
+        and args.cc98_autosign_command
+        in {"start", "check"}
+    ):
+        if args.yes:
+            return
+        if not sys.stdin.isatty():
+            raise InputError(
+                "Pass --yes explicitly for CC98 sign-in writes"
+            )
+        operation = (
+            "启用每日自动签到"
+            if args.cc98_autosign_command == "start"
+            else "立即执行一次 CC98 签到"
+        )
+        log(f"将{operation}，并确认今日签到状态。")
+        print("确认执行？[y/N] ", file=sys.stderr, end="", flush=True)
+        if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+            raise InputError("Operation cancelled")
         return
     if args.command != "homework" or args.homework_command not in {"submit", "retract"} or args.yes:
         return
     if not sys.stdin.isatty():
-        raise InputError("非交互式提交或撤回必须显式传入 --yes")
+        raise InputError(
+            "Pass --yes explicitly for non-interactive homework submission or retraction"
+        )
     operation = "提交" if args.homework_command == "submit" else "撤回"
     detail = f"；文件：{args.file.expanduser().absolute()}" if operation == "提交" else ""
     log(f"将真实{operation}作业 {args.activity_id}{detail}")
     print("确认执行？[y/N] ", file=sys.stderr, end="", flush=True)
     if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
-        raise InputError("操作已取消")
+        raise InputError("Operation cancelled")
 
 
 def run(args):
     confirm_write(args)
+    plugin_handler = getattr(args, "plugin_handler", None)
+    if callable(plugin_handler):
+        returned = plugin_handler(args)
+        if isinstance(returned, CommandResult):
+            return returned
+        return command_result(returned, render_mapping)
     if args.command in {"materials", "cc98"}:
         settings = Settings.load(args.config, args.http_timeout)
         client = DaemonClient(settings)
@@ -296,40 +569,52 @@ def run(args):
                 values["out"] = str(args.out.expanduser().resolve())
             if name == "download":
                 values.update(file_ids=args.file_id, overwrite=args.overwrite)
-            return client.execute("courses.materials." + name, values, wait=name == "list")
+            value = client.execute("courses.materials." + name, values, wait=name == "list")
+            return command_result(value, render_mapping)
         name = args.cc98_command
+        if name == "autosign":
+            action = args.cc98_autosign_command
+            values = {}
+            if action == "start" and args.interval is not None:
+                values["interval"] = args.interval
+            if action == "history" and args.date is not None:
+                values["date"] = args.date
+            value = client.execute(
+                "cc98.autosign." + action,
+                values,
+                wait=True,
+            )
+            return command_result(value, render_mapping)
         fields = ("webvpn_mode", "offset", "size", "keyword", "id", "best", "range", "name", "url", "directory", "filename")
         values = {key: getattr(args, key) for key in fields if getattr(args, key, None) is not None}
         if "directory" in values:
             values["directory"] = str(values["directory"].expanduser().resolve())
-        return client.execute("cc98." + name, values, wait=name not in {"image", "download"})
+        value = client.execute("cc98." + name, values, wait=name not in {"image", "download"})
+        return command_result(value, render_mapping)
     if args.command == "autosign":
         return run_autosign(args)
     if args.command in {"daemon", "session"}:
-        if args.session_command == "autostart":
-            from zju_cli.frontend.autostart import configure
-            return configure(args.autostart_action, config=args.config, timeout=args.http_timeout)
         if args.session_command == "run":
             settings = Settings.load(args.config, args.http_timeout)
             from zju_cli.backend.server import serve
-            return serve(settings, handle_signals=True)
-        if args.session_command in {"start", "restart"}:
-            settings = Settings.load(args.config, args.http_timeout)
-            client = DaemonClient(settings)
-            return client.start() if args.session_command == "start" else client.restart()
+            return command_result(serve(settings, handle_signals=True), render_mapping)
         client = DaemonClient(Settings("", "", timeout_seconds=args.http_timeout or 30))
-        return client.status() if args.session_command == "status" else client.stop()
+        return command_result(client.status(), render_mapping)
     if args.command == "command":
         client = DaemonClient(Settings("", "", timeout_seconds=args.http_timeout or 30))
         if not client.status()["running"]:
             client = DaemonClient(Settings.load(args.config, args.http_timeout))
-        return client.call({"action": "command.list"})
+        return command_result(client.call({"command": "command.list"}), render_command_list)
     if args.command in {"zjuam", "webvpn"}:
         client = DaemonClient(Settings("", "", timeout_seconds=args.http_timeout or 30))
         if not client.status()["running"]:
-            return {"daemon_running": False, "authenticated": False}
-        return client.call({"action": "command", "command": args.command + ".status",
-                            "parameters": {}}, start=False)
+            return command_result(
+                {"daemon_running": False, "authenticated": False},
+                render_mapping,
+            )
+        value = client.call({"command": args.command + ".status",
+                             "parameters": {}})
+        return command_result(value, render_mapping)
     if args.command in {"task", "schedules"}:
         settings = Settings.load(args.config, args.http_timeout)
         client = DaemonClient(settings)
@@ -339,12 +624,12 @@ def run(args):
                 validate_wait_timeout(args.wait_timeout)
                 started = time.monotonic()
                 while True:
-                    task = client.call({"action": "command", "command": "task.get",
-                        "parameters": {"task_id": args.task_id}, "username": settings.username})
+                    task = client.call({"command": "task.get",
+                        "parameters": {"task_id": args.task_id}})
                     if task.get("state") in {"succeeded", "failed", "cancelled", "interrupted"}:
-                        return task
+                        return command_result(task, render_tasks)
                     if args.wait_timeout is not None and time.monotonic() - started >= args.wait_timeout:
-                        return {**task, "wait_timed_out": True}
+                        return command_result({**task, "wait_timed_out": True}, render_tasks)
                     time.sleep(0.25)
             parameters = {key: getattr(args, key) for key in ("task_id", "command", "state", "limit")
                           if hasattr(args, key) and getattr(args, key) is not None}
@@ -355,32 +640,34 @@ def run(args):
                 try:
                     parameters["parameters"] = json.loads(args.parameters)
                 except ValueError as exc:
-                    raise InputError("--parameters 必须是 JSON") from exc
+                    raise InputError("--parameters must be JSON") from exc
                 if args.data_dir is not None:
                     parameters["artifact_root"] = str(args.data_dir.expanduser().resolve())
-            result = client.call({"action": "command", "command": "task." + action,
-                "parameters": parameters, "username": settings.username})
+            result = client.call({"command": "task." + action,
+                "parameters": parameters})
             if action in {"submit", "resume"}:
-                return {"task_id": result}
+                return command_result({"task_id": result}, render_mapping)
             if action == "cancel":
-                return result, 0
-            return {"tasks": result} if isinstance(result, list) else result
+                return command_result(result, render_tasks)
+            value = {"tasks": result} if isinstance(result, list) else result
+            return command_result(value, render_tasks)
         action = args.schedule_command
         parameters = {"schedule_id": args.schedule_id} if hasattr(args, "schedule_id") else {}
         if action == "create":
             try:
                 values = json.loads(args.parameters)
             except ValueError as exc:
-                raise InputError("--parameters 必须是 JSON") from exc
+                raise InputError("--parameters must be JSON") from exc
             if not isinstance(values, dict):
-                raise InputError("--parameters 必须是 JSON 对象")
+                raise InputError("--parameters must be a JSON object")
             parameters = {"command": args.target_command, "parameters": values,
                           "interval": args.interval, "enabled": args.enabled}
-        result = client.call({"action": "command", "command": "schedule." + action,
-            "parameters": parameters, "username": settings.username})
+        result = client.call({"command": "schedule." + action,
+            "parameters": parameters})
         if action == "create":
-            return {"schedule_id": result}
-        return {"schedules": result} if isinstance(result, list) else result
+            return command_result({"schedule_id": result}, render_mapping)
+        value = {"schedules": result} if isinstance(result, list) else result
+        return command_result(value, render_schedules)
     if args.command == "class-audio":
         return run_audio(args)
     service = RemoteService(
@@ -388,18 +675,113 @@ def run(args):
         on_progress=None if args.quiet else log,
     )
     if args.command == "todos":
-        return service.todos()
+        return command_result(service.todos(), render_todos)
     if args.command == "courses":
-        return service.courses(args.keyword, args.status)
+        return command_result(service.courses(args.keyword, args.status), render_courses)
     if args.command == "homework":
         if args.homework_command == "list":
-            return service.homework(args.course_id, not args.no_submission)
+            return command_result(
+                service.homework(args.course_id, not args.no_submission),
+                render_homework,
+            )
         if args.homework_command == "submit":
-            return service.submit_homework(args.activity_id, args.file, args.comment)
-        return service.retract_homework(args.activity_id)
+            return command_result(
+                service.submit_homework(args.activity_id, args.file, args.comment),
+                render_mapping,
+            )
+        return command_result(
+            service.retract_homework(args.activity_id),
+            render_mapping,
+        )
     if args.command == "schedule":
-        return service.schedule(args.date, args.end_date)
-    raise InputError("未知命令")
+        return command_result(service.schedule(args.date, args.end_date), render_schedule)
+    raise InputError("Unknown command")
+
+
+def _autosign_schedule(database, *, enabled=None):
+    if not database.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(database)) as db, db:
+            row = db.execute(
+                "SELECT document FROM schedules WHERE id=?",
+                ("autosign",),
+            ).fetchone()
+            if row is None:
+                return None
+            document = json.loads(row[0])
+            if enabled is not None:
+                document["enabled"] = bool(enabled)
+                db.execute(
+                    "UPDATE schedules SET document=? WHERE id=?",
+                    (json.dumps(document, allow_nan=False), "autosign"),
+                )
+            return document
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+
+def _offline_autosign_view(command, parameters=None):
+    """Local queries and disabling do not start a daemon or require credentials."""
+    from zju_cli.shared.records import RecordStore
+
+    state_database = default_data_dir()
+    tasks_database = state_database / "tasks.sqlite3"
+    database = state_database / "scheduler.sqlite3"
+    empty = {
+        "enabled": False,
+        "running": False,
+        "last_successful_check": None,
+        "next_check": None,
+        "error": None,
+    }
+    if not database.is_file():
+        if command == "history":
+            return {"query_count": 0, "events": []}
+        if command == "list":
+            return {"activities": []}
+        return empty
+    records = RecordStore(database)
+    owner = records.get("autosign", "owner")
+    if not owner:
+        if command == "history":
+            return {"query_count": 0, "events": []}
+        if command == "list":
+            return {"activities": []}
+        return empty
+    namespace = "autosign:" + owner["username"]
+    control = records.get(namespace, "control", {})
+    control.pop("enabled", None)
+    schedule = _autosign_schedule(tasks_database)
+    if command == "stop":
+        schedule = _autosign_schedule(tasks_database, enabled=False)
+        records.put(namespace, "control", control)
+    if command == "history":
+        date = (parameters or {}).get("date")
+        return {
+            "query_count": 0,
+            "events": [
+                event
+                for event in records.events(namespace)
+                if date is None or event["confirmed_at"].startswith(date)
+            ],
+        }
+    if command == "list":
+        return {
+            "activities": [
+                value
+                for key, value in records.items(namespace)
+                if key != "control"
+            ]
+        }
+    return {
+        **empty,
+        "enabled": bool(schedule and schedule.get("enabled")),
+        "last_successful_check": control.get("last_successful_check"),
+        "error": control.get("error"),
+        "failures": control.get("failures", 0),
+        "daemon_running": False,
+    }
 
 
 def run_autosign(args):
@@ -411,38 +793,41 @@ def run_autosign(args):
             if date.fromisoformat(args.date).isoformat() != args.date:
                 raise ValueError
         except ValueError as exc:
-            raise InputError("日期格式应为 YYYY-MM-DD") from exc
+            raise InputError("Date must use YYYY-MM-DD format") from exc
         parameters["date"] = args.date
     if command == "answer":
         parameters.update(activity_id=args.activity_id, code=args.code)
     if command == "start" and (args.settings is not None or args.interval is not None):
-        from zju_cli.shared.attendance_config import validate_config
         value = {}
         if args.settings:
             try:
                 value = json.loads(args.settings.expanduser().resolve().read_text(encoding="utf-8-sig"))
             except (OSError, ValueError) as exc:
-                raise InputError("无法读取签到 JSON 配置") from exc
+                raise InputError("Cannot read autosign JSON configuration") from exc
         if args.interval is not None:
             if not isinstance(value,dict):
-                raise InputError("签到配置必须为 JSON 对象")
+                raise InputError("Autosign configuration must be a JSON object")
             value["interval"] = args.interval
-        validate_config(value)
         parameters["config"] = value
     read_only = command in {"status", "list", "history", "stop"}
     settings = Settings("", "") if read_only else Settings.load(args.config, args.http_timeout)
     client = DaemonClient(settings)
+    renderer = {
+        "list": render_autosign_activities,
+        "history": render_autosign_history,
+    }.get(command, render_mapping)
     if read_only and not client.status()["running"]:
-        from zju_cli.shared.attendance_state import offline_view
-        return offline_view(command, parameters)
+        return command_result(_offline_autosign_view(command, parameters), renderer)
     if read_only:
-        return client.call({
-            "action": "command",
-            "command": "autosign." + command,
-            "parameters": parameters,
-            "username": None,
-        }, start=False)
-    return client.execute("autosign." + command, parameters)
+        return command_result(client.call({
+                "command": "courses.autosign." + command,
+                "parameters": parameters,
+            }), renderer)
+    return command_result(
+        client.execute(
+            "courses.autosign." + command, parameters),
+        renderer,
+    )
 
 
 def main(argv=None) -> int:
@@ -452,20 +837,21 @@ def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
         returned = run(args)
-        if isinstance(returned, tuple):
-            result, code = returned
+        if isinstance(returned, CommandResult):
+            command = returned
         else:
-            result = returned
-            code = 5 if result.get("output_error") else (
-                7 if result.get("wait_timed_out") else
-                4 if result.get("ok") is False or result.get("state", result.get("status")) in {"failed", "cancelled", "interrupted"} else 0)
-        emit(result, as_json=args.json)
-        return code
+            # Keep run() patchable for callers that still return plain data.
+            command = command_result(returned, render_mapping)
+        if args.json:
+            print(json.dumps(command.value, ensure_ascii=False, indent=2))
+        else:
+            command.renderer(command.value)
+        return command.exit_code if command.exit_code is not None else _exit_code(command.value)
     except ZjuError as exc:
         if args.json:
             log(json.dumps({"error": {"type": type(exc).__name__, "message": str(exc), "exit_code": exc.exit_code}}, ensure_ascii=False))
         else:
-            log(f"错误：{exc}")
+            log(f"Error: {exc}")
         return exc.exit_code
     except KeyboardInterrupt:
         if args.command == "class-audio":

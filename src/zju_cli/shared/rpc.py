@@ -1,6 +1,9 @@
-"""Shared loopback RPC constants and endpoint discovery."""
-from zju_cli.shared.runtime import local_endpoint
+"""Shared loopback RPC constants."""
+
+RPC_HOST = "127.0.0.1"
+RPC_PORT = 28765
 MAX_REQUEST = 4 * 1024 * 1024
 
-def endpoint(settings):
-    return local_endpoint()
+
+def endpoint():
+    return RPC_HOST, RPC_PORT

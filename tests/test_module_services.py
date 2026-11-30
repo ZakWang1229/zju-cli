@@ -115,13 +115,17 @@ class ModuleServicesTests(unittest.TestCase):
         calls = []
         session = Mock()
         uploads = [{"id": 7, "name": "slides.pdf", "size": 4, "key": "v1"}]
-        session.json.side_effect = lambda *a, **k: (200, {"activities": [{"id": 1, "type": "material", "uploads": uploads}], "pages": 1})
+        session.json.side_effect = lambda *a, **k: (
+            200,
+            {"activities": [{"id": 1, "type": "material", "uploads": uploads}], "pages": 1},
+            "https://courses.zju.edu.cn/api",
+        )
         def fetch(url, stream, check=None):
             calls.append(url)
             if check:
                 check()
             stream.write(b"data")
-            return 4
+            return 4, "https://courses.zju.edu.cn/api/uploads/7/blob"
         session.download.side_effect = fetch
         config = Settings("account", "password")
         service = MaterialsService(config, lambda operation: operation(session))
@@ -138,16 +142,40 @@ class ModuleServicesTests(unittest.TestCase):
             with self.assertRaises(LocalFileError):
                 other.transfer("1", root, sync=True)
 
+    def test_material_download_detects_cas_login_redirect(self):
+        session = Mock()
+        uploads = [{"id": 7, "name": "slides.pdf", "size": 4}]
+        session.json.return_value = (
+            200,
+            {
+                "activities": [{"id": 1, "type": "material", "uploads": uploads}],
+                "pages": 1,
+            },
+            "https://courses.zju.edu.cn/api",
+        )
+
+        def fetch(url, stream, check=None):
+            stream.write(b"data")
+            return 4, "https://zjuam.zju.edu.cn/cas/login"
+
+        session.download.side_effect = fetch
+        service = MaterialsService(Settings("account", "p"), lambda operation: operation(session))
+        with TemporaryDirectory() as root:
+            result = service.transfer("1", root)
+        self.assertFalse(result["ok"])
+        self.assertIn("Session expired", result["failed"][0]["error"])
+
     def test_materials_list_deduplicates_and_single_failure_continues(self):
         session = Mock()
         session.json.return_value = (200, {"activities": [{"type": "material", "uploads": [
             {"id": 1, "name": "a.txt", "size": 1}, {"id": 1, "name": "a.txt", "size": 1},
-            {"id": 2, "name": "b.txt", "size": 1}]}]})
+            {"id": 2, "name": "b.txt", "size": 1}]}]},
+            "https://courses.zju.edu.cn/api")
         def fetch(url, stream, **kwargs):
             if "/1/" in url:
                 raise RemoteError("missing")
             stream.write(b"b")
-            return 1
+            return 1, url
         session.download.side_effect = fetch
         service = MaterialsService(Settings("account", "p"), lambda operation: operation(session))
         self.assertEqual(service.list("1")["count"], 2)

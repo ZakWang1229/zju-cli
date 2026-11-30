@@ -14,6 +14,9 @@ zju autosign history --date 2026-10-23 --json
 zju autosign stop                            # 持久禁用
 ```
 
+CLI 中的 `autosign.*` 子命令对应后台的 `courses.autosign.*`
+命令，签到查询、手动处理和自动检查都归属 Courses 站点。
+
 首次启用前应核对雷达地点配置，示例见 [autosign.example.json](autosign.example.json)。不设置 Windows 启动项；后台以后每次启动都会恢复曾显式启用的 autosign。`status/list/history/stop` 在后台未运行时直接使用本地记录，无需学校凭据；`discover` 是只读操作，不改变启用状态。后台已在运行时使用它绑定的主账号。
 
 默认每轮结束后等待 4 秒，不重叠、不积压；查询失败按 4、8、16、32、60 秒退避，恢复后使用配置间隔。数字码仅来自查询接口或显式 `answer`，没有枚举或批量试码。雷达依次使用配置地点、去重后的候选点及有足够距离反馈时的估计点，单活动有提交次数上限；距离不足、明确拒绝或尝试用尽时保留结束原因。默认地点沿用原脚本东一教学楼，默认候选点沿用原脚本列表。
@@ -26,16 +29,11 @@ zju autosign stop                            # 持久禁用
 
 `autosign history` 同时输出 `query_count`：本次后台启动以来执行的检查轮数（包括失败和手动 discover，同一轮内部认证重试不重复计数）。日期筛选仅影响历史事件；后台重启归零，离线显示 0，停止再开启 autosign 不清零。
 
-Windows 登录自启动统一后台：`zju daemon autostart enable`。
-使用 `zju daemon autostart status` 查看，`zju daemon autostart disable` 关闭。
-启动项位于当前用户的注册表 Run 项，无需管理员权限；登录后通过 pythonw 隐藏启动。
-可用 `--config` 指定配置文件，路径会转为绝对路径；默认使用当前目录的 `.env`（存在时）或 `~/.secrets/zju-cli/.env`。
-启动项不保存账号密码，启动时读取配置并通过标准输入传给后台。若仅使用临时环境变量配置凭据，应先配置持久的 `.env` 文件。
-`daemon stop` 仅停止本次后台，下一次登录仍会启动；暂停的下载仍需显式恢复。显式启用的 autosign 在后台重启后恢复。
+CLI 不创建隐藏后台，也不管理 Windows 登录启动项。需要常驻时应由 systemd、Windows 任务计划程序或其他进程管理器运行 `zju daemon run`，并由该管理器负责重启、日志和资源回收。
 
 浙江大学「学在浙大 / 智云课堂」命令行工具：查询待办、课程、作业和课表，提取回放音频。
 
-基于 Python 3.11+，依赖 httpx、cryptography，Windows 另安装 tzdata。支持 JSON 输出、模块化 daemon、统一任务队列、课程资料同步和 CC98 查询。
+基于 Python 3.11+，依赖 httpx、cryptography，Windows 另安装 tzdata。支持 JSON 输出、模块化 daemon、统一任务队列、课程资料同步、CC98 查询与每日自动签到。
 
 | 功能 | 命令 |
 | --- | --- |
@@ -43,10 +41,10 @@ Windows 登录自启动统一后台：`zju daemon autostart enable`。
 | 作业详情、提交与撤回 | `homework list / submit / retract` |
 | 智云课表 | `schedule` |
 | 回放音频与后台任务 | `class-audio extract / submit / jobs` |
-| 统一后台 | `daemon status / start / restart / stop / run`（`session` 为别名） |
+| 统一后台 | `daemon status / run`（`session` 为别名） |
 | 后台接口 | `command list`、`task submit / get / wait / list / cancel / resume`、`schedules create / get / list / enable / disable / delete` |
 | 课程资料 | `materials list / download / sync` |
-| CC98 论坛 | `cc98 search / posts / hot / new / boards / board / user / image / download / status` |
+| CC98 论坛 | `cc98 search / posts / hot / new / boards / board / user / image / download / status / autosign` |
 
 本项目为非官方工具，暂不提供 MCP 服务。登录与平台接口实现参考了 EviterLesRoses2 的 [vibe-learning-in-zju](https://github.com/EviterLesRoses2/vibe-learning-in-zju)。
 
@@ -67,7 +65,7 @@ zju --help
 
 ### 2. 配置账号
 
-在当前目录创建 `.env`，格式参考 [.env.example](.env.example)：
+将配置写入默认文件 `~/.secrets/zju-cli/.env`，或使用 `--config` 指定路径。格式参考 [.env.example](.env.example)：
 
 ```dotenv
 ZJU_USER=你的学号
@@ -88,14 +86,13 @@ export ZJU_USER="你的学号"
 export ZJU_PASS="你的密码"
 ```
 
-长期使用可将凭据放在默认配置文件中，无需在每个工作目录创建 `.env`：
+默认配置文件：
 
 | 系统 | 默认凭据文件 |
 | --- | --- |
-| Windows | `%USERPROFILE%\.secrets\zju-cli\.env` |
-| Linux / macOS | `~/.secrets/zju-cli/.env` |
+| Windows / Linux / macOS | `~/.secrets/zju-cli/.env` |
 
-配置优先级从高到低为：**环境变量 → `--config` 指定的文件（未指定时为当前目录 `.env`）→ 默认凭据文件**。
+配置优先级为 **环境变量 → `--config` 指定文件 → `~/.secrets/zju-cli/.env`**。显式传入 `--config` 时只读取该文件，不叠加默认文件；当前工作目录的 `.env` 不会被隐式读取。
 
 ### 3. 查询
 
@@ -136,6 +133,13 @@ zju homework retract --activity-id 23456 --yes
 ```
 
 写请求不自动重试。提交超时后操作可能已经生效，请先查询作业状态，避免重复提交。
+
+### 可选模块插件
+
+核心包只加载已安装的模块插件。插件通过 `zju_cli.plugins` entry point
+注册，并在同一 Python 环境中向 CLI 和 daemon 提供自己的命令。未安装插件时，
+公开 CLI 和 daemon 正常启动，只是不出现对应命令。插件的源码和依赖不进入
+`zju-cli` 的 wheel。
 
 ### 课表
 
@@ -195,7 +199,7 @@ zju class-audio jobs result $jobId --json
 | --- | --- | --- |
 | `--wait-timeout` | `extract` / `jobs wait` 的前台等待时间 | 不限 |
 | `--timeout` | 本次 ffmpeg 运行时间 | 不限 |
-| `--http-timeout` | 单次登录或接口请求时间 | 30 秒 |
+| `--http-timeout` | 客户端 RPC 连接超时；后台站点请求使用 daemon 启动配置 | 30 秒 |
 
 以上时间单位均为秒。等待超时仅结束本次等待，任务继续运行，可查询相同 ID。
 
@@ -230,7 +234,6 @@ zju-cli/
   scheduler.sqlite3
   tasks/<task-id>/
     audio.m4a
-  logs/daemon-YYYY-MM-DD.log
 ```
 
 任务目录会保留一份完整音频，额外占用一份录音的磁盘空间。若目标文件在下载期间被其他程序创建，默认保留已有文件，结果包含 `output_error`；可用 `jobs result --out` 导出到新路径。
@@ -259,24 +262,22 @@ zju --config ./credentials.env courses --json --quiet
 
 ### 后台复用登录
 
-首次执行需要鉴权的命令时自动启动认证后台。后台在内存中持有 CAS Cookie；同一账号首次登录后，访问另一个平台时先使用已有 CAS 登录态获取该平台的新票据。CAS 再次返回登录表单时才提交账号密码。各平台建立的会话在后台缓存，后续 CLI 请求与任务通过后台模块使用认证能力。
+业务命令不会自动启动后台。首次使用前，在一个终端前台运行 `zju daemon run`，其他终端即可共享该进程。daemon 启动时执行一次 CAS 登录，Courses、CMC 和已安装插件从该登录会话派生各自的站点会话；初始化完成后 CAS 种子被关闭。运行期间各业务模块复用自己的站点会话，失效时重新执行一次全新的 CAS 登录，不在业务模块之间复用 CAS Cookie。
 
 ```sh
 zju daemon status --json
-zju daemon start
-zju daemon restart
-zju daemon stop
+zju daemon run
 ```
 
-Linux 服务管理器可使用前台入口 `zju daemon run`；它保持进程运行并响应 SIGINT/SIGTERM。`ZJU_LOG_OUTPUT=stderr` 可将日志交给 systemd 收集，默认按上海日期写入用户状态目录的 `logs/daemon-YYYY-MM-DD.log`。
+Linux 推荐用 systemd 用户服务运行 `zju daemon run`；仓库提供 [deploy/systemd/zju-cli.service](deploy/systemd/zju-cli.service) 示例。Windows 可使用任务计划程序启动同一前台命令，或由用户保留终端运行。服务管理器负责开机恢复和崩溃重启。`Ctrl-C`、SIGINT、SIGTERM 与服务管理器正常停止都会执行统一关闭；`SIGKILL` 或强制结束进程不保证清理。
 
 `zju command list` 查看后台注册的公开命令。长任务及周期计划可通过 `zju task ...` 与 `zju schedules ...` 管理。现有课堂回放 CLI 保持原用法。
 
-`status` 不启动后台、不访问学校服务，也不需要学校凭据。每个操作系统用户共用一个后台，账号、密码、HTTP 超时和任务目录不会生成额外实例。后台绑定主账号，其他账号请求明确拒绝。
+`status` 不启动后台、不访问学校服务，也不需要学校凭据。每个操作系统用户共用一个固定端口；账号、密码、HTTP 超时和任务目录不会生成额外实例。后台绑定启动时的主账号，其他账号请求返回冲突错误。
 
-后台监听 `127.0.0.1`，用户私有运行目录存储地址与独立随机密钥，请求和响应签名校验并防止重放。凭据从启动标准输入进入内存。后台仅长期保留 CAS Cookie，每次操作使用独立站点会话；认证串行，业务 HTTP 不持有认证锁。认证失败冷却 30 秒，网络故障不触发冷却。只读认证失效最多重试一次，写入不自动重放。
+后台固定监听 `127.0.0.1:28765`，仅接受本机连接，不校验 HMAC 或 `rpc.key`。端口占用会在模块初始化前报错。RPC 请求只携带命令和参数，不包含 `action` 或 `username`；后台始终使用启动时绑定的账号。所有请求统一经过命令注册表 dispatch，dispatch 始终执行已注册 handler；异步命令由自己的注册 handler 创建任务。成功 RPC 返回 HTTP 200；参数、认证、冲突、内部错误和远端失败分别返回结构化 400、401、409、500、502 响应。后台不长期保存 CAS Cookie；Courses、CMC 和已安装插件分别维护自己的站点会话。CAS 登录串行，业务 HTTP 不持有认证锁。认证失败冷却 30 秒，网络故障不触发冷却。只读认证失效最多重试一次，写入不自动重放。
 
-`daemon stop` 停止接受业务和调度，通知任务中断并回收 ffmpeg，等待已接收的短请求结束。下次业务自动启动后台；中断任务须显式恢复，中断轮次的普通计划须显式 enable；曾显式启用的 autosign 先恢复核实。切换新版前先用旧版停止旧认证后台。模块边界及迁移细节见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+正常关闭会停止接收业务和调度，通知任务中断并回收 ffmpeg，等待已接收的短请求结束，然后逆序关闭模块并移除日志 handler。服务停止后，业务命令直接返回“后台未运行”；中断任务须显式恢复，中断轮次的普通计划须显式 enable；曾显式启用的 autosign 先恢复核实。模块边界及迁移细节见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发与验证
 
@@ -300,21 +301,21 @@ python -X utf8 scripts/smoke_readonly.py --date 2026-10-04 --end-date 2026-10-10
 
 | 模块 | 职责 |
 | --- | --- |
-| `frontend/cli.py`、`frontend/output.py` | CLI 参数、确认、退出码与展示 |
-| `frontend/rpc.py`、`frontend/remote_service.py` | 后台启动、RPC 客户端与命令映射 |
-| `frontend/autostart.py`、`frontend/task_store.py` | 登录启动配置与离线任务查询 |
-| `backend/server.py` | 签名 RPC 服务与 daemon 进程入口 |
-| `backend/daemon.py` | 模块容器、命令注册、RPC action 分发与生命周期 |
+| `frontend/cli.py` | CLI 参数、确认、退出码与各命令自己的文本展示 |
+| `frontend/rpc.py`、`frontend/remote_service.py` | RPC 客户端、错误恢复与命令映射 |
+| `frontend/task_store.py` | 离线任务查询 |
+| `backend/server.py` | 本地 RPC 服务与 daemon 进程入口 |
+| `backend/daemon.py` | 模块容器、命令注册、RPC 命令分发与生命周期 |
 | `backend/modules/` | 草案中的八个模块、统一任务与周期计划 |
-| `backend/modules/zjuam.py` | CAS 登录与独立平台会话 |
+| `backend/modules/zjuam.py`、`backend/modules/cas_http.py` | CAS 登录、CAS Cookie 会话派生与通用 Cookie HTTP 会话 |
+| `backend/modules/courses/` | Courses 站点包：入口、统一适配器、作业、资料与自动签到 |
 | `backend/modules/` | 学校平台协议、业务流程与任务入口 |
-| `backend/modules/cc98.py`、`backend/modules/webvpn.py` | 论坛与 WebVPN 协议实现 |
+| `backend/modules/cc98/` | CC98 站点包：会话、领域 Service/Adapter 和命令入口 |
+| `backend/modules/webvpn.py` | WebVPN 协议实现 |
 | `backend/modules/classroom.py`、`backend/modules/tasks.py` | ffmpeg/音频处理与任务子进程回收 |
 | `backend/logger.py` | 后台日志 |
-| `shared/http.py`、`shared/config.py`、`shared/errors.py`、`shared/rpc.py` | 共用 HTTP、配置、错误类型和 RPC 协议 |
-| `shared/runtime.py`、`shared/storage.py`、`shared/records.py` | 本机路径和业务记录 |
-| `shared/audio.py`、`shared/files.py` | 原子音频导出与文件安全写入 |
-| `shared/attendance_*.py`、`shared/validation.py` | 签到配置、离线状态及参数校验 |
+| `shared/config.py`、`shared/errors.py`、`shared/rpc.py` | 配置、错误类型和固定 RPC 端点 |
+| `shared/storage.py`、`shared/records.py` | 状态路径、原子输出和业务记录 |
 
 服务层通过回调报告进度，不直接打印，可供其他适配器复用。
 
@@ -361,18 +362,23 @@ zju cc98 posts 123456 --from 0 --size 10 --json
 zju cc98 hot --range weekly --json
 zju cc98 user --name 用户名 --json
 zju cc98 download https://file.cc98.org/example.pdf --dir ./附件 --json
+zju cc98 autosign start --yes --json
+zju cc98 autosign check --yes --json
+zju cc98 autosign status --json
 ```
 
 资料下载、同步和论坛下载默认返回 task_id；用 task wait/get/list 查看结果。资料清单位于输出目录的 course_<ID>/.materials.json，按附件 ID 去重、保存大小和 SHA-256，增量同步保留本地修改文件并报告冲突。单附件失败后继续处理，其汇总结果的 ok=false 表示需要处理失败或冲突后重试。
 
 CC98 需要 `.env` 中的 `CC98_USERNAME`、`CC98_PASSWORD`；WebVPN 使用 `ZJU_USER`、`ZJU_PASS`。`--webvpn-mode auto/direct/vpn` 控制路由；size 为 1–20，posts 默认 10，其余默认 20，nextFrom 用于下一页。图片上限 3.75 MiB，附件上限 100 MiB；同名文件编号保存。Token 只保存在后台内存，优先刷新并按路由隔离；需要验证码时返回认证错误。
 
+`cc98 autosign start --yes` 启用每日签到计划，默认每小时检查一次；签到成功后自动推迟到北京时间次日 00:05。`cc98 autosign check --yes` 立即执行一次，`stop` 停用，`status/history` 查看状态和完成记录。签到先读取今日状态，仅在未签到时 POST `/me/signin`，写后必须读回确认。
+
 协议与解析代码参考 cc98-mcp（EviterLesRoses2）与 CC98-CLI（Lucent-Snow），MIT 许可及版权声明随包保存于 LICENSE-cc98-mcp 和 LICENSE-CC98-CLI。
 
-## Linux 服务与日志
+## 服务管理与日志
 
-Linux 配置目录为 `$XDG_CONFIG_HOME/zju-cli/`，默认 `~/.config/zju-cli/`；状态目录为 `$XDG_STATE_HOME/zju-cli/`，默认 `~/.local/state/zju-cli/`；运行信息在 `$XDG_RUNTIME_DIR/zju-cli/`，缺省使用状态目录下 run/。相对 XDG 值忽略；原 `~/.secrets/zju-cli/.env` 与工作目录 `.env` 保留兼容，显式 `--config` 选择配置文件，环境变量优先。
+所有平台默认从 `~/.secrets/zju-cli/.env` 读取凭据。Linux/macOS 状态目录为 `$XDG_STATE_HOME/zju-cli/`，默认 `~/.local/state/zju-cli/`；相对 XDG 值忽略。环境变量优先，显式 `--config` 会替换默认配置文件。
 
 `deploy/systemd/zju-cli.service` 是用户服务示例。将 ExecStart 调整为安装后的绝对 zju 路径，把凭据写入权限 0600 的配置文件后，可用 `systemctl --user enable --now zju-cli.service` 启动，`journalctl --user -u zju-cli.service -f` 查看日志。前台命令 `zju daemon run` 响应 SIGINT/SIGTERM，停止调度并回收任务子进程。
 
-日志配置：`ZJU_LOG_LEVEL=INFO`、`ZJU_LOG_OUTPUT=file/stderr`、`ZJU_LOG_TIMEZONE=Asia/Shanghai/UTC`，以及可选的 `ZJU_LOG_DIR`。文件默认按日保留，重启追加，目录及私有文件在 Linux 下分别限制为 0700、0600。日志写入失败不改变业务结果。
+日志只写入前台进程的 `stderr`，由终端、systemd/journald、任务计划程序或其他进程管理器负责保存。`ZJU_LOG_LEVEL` 可设为 `DEBUG/INFO/WARNING/ERROR`，`ZJU_LOG_TIMEZONE` 可设为 `Asia/Shanghai/UTC`；模块名会保留在每行中。CLI 不再创建 `daemon-YYYY-MM-DD.log`，旧的 `ZJU_LOG_OUTPUT` 和 `ZJU_LOG_DIR` 会被忽略。

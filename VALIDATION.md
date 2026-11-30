@@ -1,5 +1,64 @@
 # 重构验证记录
 
+## 可选模块插件迁移
+
+- 核心包通过 `zju_cli.plugins` entry point 发现插件；插件提供
+  `create_module(daemon, config)`、`register_cli(commands, shared)` 与
+  `handle_cli(args)`，真实写入确认通过可选的 `confirm_write(args)` 参与。
+- 插件缺失时公开 CLI/daemon 没有额外命令或模块，也不会导入插件源码。
+- 私有插件包含独立 `pyproject.toml`、entry point、CLI、后台模块和专用测试。
+- 私有插件定向回归 58 项通过，覆盖 CLI、任务元数据、会话刷新、签到/签退流程、
+  写后读回、丢响应不重提和版本检查。
+
+## CC98 站点包重构（2026-11-28）
+
+- 默认凭据路径调整为 `~/.secrets/zju-cli/.env`，环境变量继续覆盖文件内容，显式 `--config` 仍替换默认来源；工作目录 `.env` 不参与隐式读取。
+- `cc98/` 按论坛与下载拆为 `forum.py`、`download.py`，共享 OAuth、WebVPN 回退和 HTTP 原语位于 `adapter.py`；`module.py` 统一缓存分路由客户端、重试一次读会话并注册命令。
+- CC98 图片和附件改为通过 `register_task_handler()` 注册，保留 `cc98.download`、`cc98.image` 的持久任务语义。
+- 定向回归覆盖 CC98 Token 刷新/401/非 JSON/下载安全、读会话单次重建、每日签到状态/写入/读回、自动计划的启用/间隔/重启字段、CLI 与 task/schedule 显式确认、命令元数据和包布局。
+
+## Courses 站点域与自动签到整合（2026-11-28）
+
+- Courses 站点包统一为 `module.py`、`adapter.py`、`homework.py`、`materials.py` 和 `autosign.py`；`module.py` 持有唯一命令映射，`adapter.py` 只保留共享基础协议。
+- `HomeworkService`、`MaterialsService` 和 `AutosignService` 分别拥有同文件内的 Adapter，不跨领域调用 Adapter。
+- 删除旧签到文件、类、命令和成员名。签到查询、手动输入和自动策略统一归入 `AutosignService`，后台命令统一为 `courses.autosign.*`。
+- 本轮按要求未运行测试。
+
+## CAS 与站点会话职责拆分（2026-11-27）
+
+- `ZjuamModule` 每次 `new_session()` 都执行全新的 CAS 登录，不保存或复用 CAS Cookie；daemon 初始化时只执行一次 CAS 登录作为临时种子。
+- Courses、CMC 和已安装插件初始化时从同一 CAS 种子克隆独立站点会话，之后各自缓存并按需重新请求全新 CAS 登录；AutosignClient 复用 Courses 站点 Cookie 的独立副本。
+- 测试覆盖 CAS Cookie 不回写站点 Cookie、重复请求不重复提交密码及现有签到刷新语义。
+- 完整回归 `python -m unittest discover -s tests -v`：190 项，189 项通过、1 项因 Windows 跳过 POSIX 权限检查，耗时 61.897 秒；源码编译与 `git diff --check` 通过。
+
+## RPC 命令协议收敛（2026-11-27）
+
+- 删除 RPC 请求中的 `action` 和 `username`。客户端、服务端与任务轮询统一发送 `{"command": ..., "parameters": ...}`，可选携带 `timeout` 和 `artifact_root`。
+- `Daemon.handle_rpc()` 无条件调用 `CommandRegistry.dispatch()`；dispatch 始终执行已注册 handler，异步命令在模块注册阶段自行接入任务队列。内部/外部命令区分已删除。
+- CLI、daemon 和 RPC 中用户可见的异常消息已统一为英文；源码扫描未发现包含中文字符的 raise 消息。
+- 当时配置文件不再兼容 `~/.secrets/zju-cli/.env` 或工作目录 `.env`，改为平台配置目录；2026-11-28 已按用户要求恢复 `~/.secrets/zju-cli/.env` 作为唯一默认来源。
+- 完整回归 `python -m unittest discover -s tests`：185 项，184 项通过、1 项因 Windows 跳过 POSIX 权限检查，耗时 61.222 秒；源码编译与 `git diff --check` 通过。
+
+## 前台 daemon、HTTP 错误边界与 stderr 日志（2026-11-27）
+
+- CLI 只保留 `daemon run` 和 `daemon status`；删除 `start/restart/stop/autostart`、detached `Popen`、stdin 配置传输、客户端停止/重启等待，以及 RPC `stop`、`daemon.stop` 和 shutdown 返回标志。
+- `serve()` 先绑定 `127.0.0.1:28765`，再初始化 daemon；端口冲突不会创建任务数据库或模块资源。正常 SIGINT、SIGTERM 和 Windows SIGBREAK 会停止调度与任务、回收模块并退出 0。
+- RPC 成功响应统一为 HTTP 200 `{"result": ...}`；已覆盖 400、401、404、405、409、413、500、502 的结构化错误和非 200 客户端恢复。内部异常只在最外层记录一次完整堆栈，客户端只收到通用消息。
+- 日志固定为单一 stderr handler；删除 daemon 文件日志、`log_output`、`log_dir`、`ZJU_LOG_OUTPUT`、`ZJU_LOG_DIR` 与日切文件路径逻辑。所有业务模块使用 `logging.getLogger(__name__)`。
+- 实测发现并移除当前用户 Run 项 `zju-cli`，其原值为已失效的 `pythonw.exe -m zju_cli.autostart`；复查无对应后台或 autostart 进程，`daemon start` 现由 argparse 明确拒绝。
+- 完整回归 `python -m unittest discover -s tests`：184 项，183 项通过、1 项因 Windows 跳过 POSIX 权限检查，耗时 62.503 秒；源码编译与 `git diff --check` 通过。
+
+## 本机 RPC 与模块边界简化（2026-11-27）
+
+- `CasHttpSession` 从 `shared/http.py` 移至 `backend/modules/cas_http.py`；底层保留最终 URL 和原始 HTTP/网络异常，不再直接解释登录过期。
+- 课程、智云和 autosign 在业务层识别 `401`、最终 CAS 登录跳转与网络异常；`403` 保持 `RemoteError`。读请求最多刷新一次，已发出的写请求不自动重放。
+- 作业预签名上传改用普通 `httpx` PUT，拒绝 3xx/4xx/5xx，错误不包含签名 URL。
+- 普通业务命令不再隐式启动 Daemon；`RpcServer` 不存在时直接报告后台未运行。
+- 本机 RPC 改为固定 `127.0.0.1:28765`，移除 HMAC、nonce、时间窗口、`rpc.key` 和 RPC 专用 runtime 目录。
+- `shared/files.py` 并入 `shared/storage.py`；删除 `shared/validation.py`，校验逻辑回归各业务模块。`attendance_state.py` 并入 CLI，签到配置与雷达算法并入 autosign。
+- 删除 `shared/runtime.py` 和 `protect()`。
+- 完整回归 `python -m unittest discover -s tests -v`：182 项，180 项通过、2 项因平台环境跳过，耗时 69.252 秒。
+
 ## 旧架构内部迁移层清理（2026-11-05）
 
 - 删除 Daemon 启动时将旧运行目录 `scheduler.sqlite3` 复制到状态目录的逻辑，离线签到视图也只读取当前状态目录。

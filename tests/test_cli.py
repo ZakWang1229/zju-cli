@@ -3,12 +3,33 @@ import json
 import unittest
 from unittest.mock import patch
 
-from zju_cli.frontend.cli import main, parser
+from zju_cli.frontend.cli import _exit_code, main, parser
 from zju_cli.shared.errors import ConfigError
 from zju_cli.frontend.remote_service import RemoteService
 
 
 class CliTests(unittest.TestCase):
+    def test_list_results_have_success_exit_code(self):
+        self.assertEqual(_exit_code([]), 0)
+
+    def test_daemon_only_exposes_foreground_run_and_status(self):
+        daemon = next(
+            action
+            for action in parser()._actions
+            if getattr(action, "dest", None) == "command"
+        )
+        lifecycle = daemon.choices["daemon"]
+        choices = next(
+            action
+            for action in lifecycle._actions
+            if getattr(action, "dest", None) == "session_command"
+        )
+        self.assertEqual(set(choices.choices), {"run", "status"})
+        for removed in ("start", "restart", "stop", "autostart"):
+            with self.subTest(removed=removed), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser().parse_args(["daemon", removed])
+
     def test_task_and_schedules_keep_target_command_separate(self):
         from zju_cli.frontend.cli import parser
         task = parser().parse_args(["task", "submit", "classroom.audio.download"])
@@ -19,7 +40,7 @@ class CliTests(unittest.TestCase):
         for command in ("status","stop","list","history"):
             with patch("zju_cli.frontend.cli.DaemonClient") as client, \
                  patch("zju_cli.frontend.cli.Settings.load") as load, \
-                 patch("zju_cli.shared.attendance_state.offline_view", return_value={"enabled":False}) as local, \
+                 patch("zju_cli.frontend.cli._offline_autosign_view", return_value={"enabled":False}) as local, \
                  patch("sys.stdout",io.StringIO()):
                 client.return_value.status.return_value={"running":False}
                 self.assertEqual(main(["autosign",command,"--json"]),0)
@@ -32,9 +53,37 @@ class CliTests(unittest.TestCase):
             client.return_value.execute.return_value={"state":"success"}
             self.assertEqual(main(["autosign","answer","123","--code","0123","--json"]),0)
             client.return_value.execute.assert_called_once_with(
-                "autosign.answer", {"activity_id": "123", "code": "0123"})
+                "courses.autosign.answer",
+                {"activity_id": "123", "code": "0123"})
         with patch("sys.stderr",io.StringIO()):
             self.assertEqual(main(["autosign","history","--date","bad","--json"]),2)
+
+    def test_autosign_commands_use_courses_namespace(self):
+        with patch("zju_cli.frontend.cli.Settings.load", return_value=__import__(
+                "zju_cli.shared.config", fromlist=["Settings"]
+             ).Settings("user", "password")), \
+             patch("zju_cli.frontend.cli.DaemonClient") as client, \
+             patch("sys.stdout", io.StringIO()):
+            client.return_value.execute.return_value = {"state": "success"}
+            self.assertEqual(main([
+                "autosign", "answer", "123", "--code", "0123", "--json",
+            ]), 0)
+            client.return_value.execute.assert_called_once_with(
+                "courses.autosign.answer",
+                {"activity_id": "123", "code": "0123"},
+            )
+        with patch("zju_cli.frontend.cli.DaemonClient") as client, \
+             patch("sys.stdout", io.StringIO()):
+            client.return_value.status.return_value = {"running": True}
+            client.return_value.call.return_value = {
+                "activities": [],
+                "query_count": 0,
+            }
+            self.assertEqual(main(["autosign", "list", "--json"]), 0)
+            client.return_value.call.assert_called_once_with({
+                "command": "courses.autosign.list",
+                "parameters": {},
+            })
 
     def test_transcript_command_is_removed(self):
         with patch("sys.stderr", io.StringIO()):

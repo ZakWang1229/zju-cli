@@ -8,7 +8,12 @@ version = "0.2.0"
 description = "CLI for Zhejiang University learning platform workflows"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["httpx>=0.27", "cryptography>=42", "tzdata>=2024.1; sys_platform == 'win32'"]
+dependencies = [
+    "httpx>=0.27",
+    "cryptography>=42",
+    "python-dotenv>=1.0",
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
 keywords = ["zju", "cli", "courses"]
 classifiers = [
     "Programming Language :: Python :: 3",

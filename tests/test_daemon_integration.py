@@ -9,14 +9,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from zju_cli.backend.daemon import Daemon
+from zju_cli.backend.modules.courses import CoursesAdapter
 from zju_cli.shared.config import Settings
-from zju_cli.shared.errors import RemoteError
+from zju_cli.shared.errors import BusyError
 from zju_cli.backend.modules.classroom import extract_audio
 
 
-def run_task(app, command, parameters, username):
-    task_id = app.tasks.submit_request(
-        command, parameters, username=username)
+def run_task(app, command, parameters):
+    task_id = app.tasks.submit_request(command, parameters)
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         task = app.tasks.get(task_id)
@@ -40,7 +40,7 @@ class DaemonIntegrationTests(unittest.TestCase):
             app.classroom.service.audio = audio
             try:
                 task_id = app.tasks.submit_request("classroom.audio.download", {"sub_id": "42", "course_id": "1",
-                    "out": str(target)}, username="one")
+                    "out": str(target)})
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
                     row = app.tasks.get(task_id)
@@ -54,8 +54,7 @@ class DaemonIntegrationTests(unittest.TestCase):
                 result = run_task(
                     app,
                     "classroom.audio.export",
-                    {"source_task_id": task_id, "out": str(exported)},
-                    "one")
+                    {"source_task_id": task_id, "out": str(exported)})
                 self.assertEqual(exported.read_bytes(), b"complete-audio")
                 self.assertEqual(result["out_path"], str(exported))
                 self.assertNotIn("output_error", result)
@@ -76,7 +75,7 @@ class DaemonIntegrationTests(unittest.TestCase):
             app.classroom.service.audio = audio
             try:
                 task_id = app.tasks.submit_request("classroom.audio.download", {"sub_id": "42", "course_id": "1",
-                    "out": str(target)}, username="one")
+                    "out": str(target)})
                 self.assertTrue(entered.wait(3))
                 app.tasks.cancel(task_id)
                 release.set()
@@ -106,8 +105,12 @@ class DaemonIntegrationTests(unittest.TestCase):
             started.set()
             return child
         with tempfile.TemporaryDirectory() as temporary:
-            app = Daemon(Settings("one", "secret"), state_dir=Path(temporary) / "state")
-            app.courses.service.todos = lambda: {"count": 0}
+            with patch.object(
+                CoursesAdapter, "todos", return_value={"count": 0}):
+                app = Daemon(
+                    Settings("one", "secret"),
+                    state_dir=Path(temporary) / "state",
+                )
             app.classroom.service.audio = lambda sub_id, course_id, target, **kwargs: extract_audio(
                 "unused-local-input", target, should_stop=kwargs["should_stop"],
                 on_media_progress=kwargs["on_media_progress"])
@@ -115,10 +118,10 @@ class DaemonIntegrationTests(unittest.TestCase):
                 with patch("zju_cli.backend.modules.classroom.subprocess.Popen", side_effect=spawn):
                     task_id = app.tasks.submit_request("classroom.audio.download", {"sub_id": "42", "course_id": "1",
                         "out": str(Path(temporary) / "audio.wav"), "overwrite": False,
-                        "ffmpeg_bin": "ffmpeg", "timeout": None}, username="one")
+                        "ffmpeg_bin": "ffmpeg", "timeout": None})
                     self.assertTrue(started.wait(3))
                     self.assertIsNone(children[0].poll())
-                    self.assertEqual(run_task(app, "courses.todos", {}, "one"),
+                    self.assertEqual(run_task(app, "courses.todos", {}),
                                      {"count": 0})
                     app.close()
                 self.assertIsNotNone(children[0].poll())
@@ -142,7 +145,7 @@ class DaemonIntegrationTests(unittest.TestCase):
             target = Path(temporary) / "output.wav"
             try:
                 task_id = app.tasks.submit_request("classroom.audio.download", {"sub_id": "42", "course_id": "1",
-                    "out": str(target), "overwrite": False, "ffmpeg_bin": "ffmpeg", "timeout": None}, username="one")
+                    "out": str(target), "overwrite": False, "ffmpeg_bin": "ffmpeg", "timeout": None})
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
                     job = app.tasks.get(task_id)
@@ -173,26 +176,25 @@ class DaemonIntegrationTests(unittest.TestCase):
     def test_slow_business_does_not_hold_status_lock_and_stop_waits(self):
         entered, release = threading.Event(), threading.Event()
         with tempfile.TemporaryDirectory() as temporary:
-            app = Daemon(Settings("one", "secret"), state_dir=Path(temporary) / "state")
-            def todos():
+            def todos(_self):
                 entered.set()
                 release.wait(5)
                 return {"count": 0}
-            app.courses.service.todos = todos
+            with patch.object(CoursesAdapter, "todos", new=todos):
+                app = Daemon(
+                    Settings("one", "secret"),
+                    state_dir=Path(temporary) / "state",
+                )
             with ThreadPoolExecutor() as executor:
                 future = executor.submit(
-                    run_task, app, "courses.todos", {}, "one")
+                    run_task, app, "courses.todos", {})
                 try:
                     self.assertTrue(entered.wait(2))
                     self.assertTrue(app.status()["accepting"])
-                    with self.assertRaises(RemoteError):
-                        app.tasks.submit_request(
-                            "courses.todos", {}, username="other")
                     app.begin_stop()
                     self.assertFalse(app.status()["accepting"])
-                    with self.assertRaises(RemoteError):
-                        app.tasks.submit_request(
-                            "courses.todos", {}, username="one")
+                    with self.assertRaises(BusyError):
+                        app.tasks.submit_request("courses.todos", {})
                 finally:
                     release.set()
                     app.close()

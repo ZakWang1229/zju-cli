@@ -17,6 +17,10 @@ import time
 import uuid
 
 from zju_cli.shared.errors import BusyError, CancelledError, InputError, RemoteError, ZjuError
+from zju_cli.backend.command_registry import (
+    dispatch_artifact_root,
+    validate_parameters,
+)
 
 logger = logging.getLogger(__name__)
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -60,7 +64,6 @@ class TaskContext:
         self.tasks, self.id = tasks, task_id
         row = tasks._rows[task_id]
         self.attempt, self.recovery, self.deadline = row["attempt"], row["recovery"], row.get("deadline")
-        self.http_timeout = row.get("http_timeout") or tasks.config.timeout_seconds
         self.cancelled = threading.Event()
         self.processes = set()
         self.lock = threading.Lock()
@@ -69,11 +72,22 @@ class TaskContext:
         if self.tasks.stopping.is_set():
             raise Interrupted()
         if self.cancelled.is_set():
-            raise CancelledError("任务已取消")
+            raise CancelledError("Task cancelled")
         if self.deadline is not None and time.time() >= self.deadline:
-            raise CancelledError("任务超过截止时间")
+            raise CancelledError("Task deadline exceeded")
 
     check = check_cancelled
+
+    def wait(self, timeout):
+        timeout = max(0.0, float(timeout))
+        self.check_cancelled()
+        if self.deadline is not None:
+            timeout = min(
+                timeout,
+                max(0.0, self.deadline - time.time()),
+            )
+        self.cancelled.wait(timeout)
+        self.check_cancelled()
 
     def should_stop(self):
         self.check_cancelled()
@@ -94,7 +108,7 @@ class TaskContext:
 
     def artifact_path(self, name):
         if not isinstance(name, str) or Path(name).name != name or name in {"", ".", ".."} or any(c in name for c in "/\\:"):
-            raise InputError("无效任务文件名")
+            raise InputError("Invalid task file name")
         configured = self.tasks._rows[self.id].get("artifact_dir")
         directory = Path(configured) if configured else (
             Path(self.tasks._rows[self.id].get("artifact_root") or self.tasks.root) / "tasks" / self.id)
@@ -131,13 +145,14 @@ class TasksModule:
         self.lock = threading.RLock()
         self.stopping = threading.Event()
         self._rows, self._parameters, self._contexts, self._futures = {}, {}, {}, {}
+        self._handlers = {}
         self._serial_locks = {}
         self.slots = threading.BoundedSemaphore(20)
         self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="task")
         with closing(sqlite3.connect(self.database)) as db, db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
-                raise InputError("未知任务数据库版本")
+                raise InputError("Unknown task database version")
             db.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, document TEXT NOT NULL)")
             db.execute("PRAGMA user_version=1")
             # Expression indexes preserve the existing document format. Building
@@ -196,42 +211,56 @@ class TasksModule:
         self._futures[task_id] = future
         future.add_done_callback(finished)
 
-    def submit_request(self, command, parameters, *, username,
-                       deadline=None, timeout=None, artifact_root=None):
-        if username != self.config.username:
-            raise RemoteError("后台绑定其他主账号，请先停止后台")
+    def register_task_handler(self, name, handler, **options):
+        self._handlers[name] = handler
+
+        def enqueue(**parameters):
+            artifact_root = dispatch_artifact_root.get()
+            task_id = self.submit_request(
+                name,
+                parameters,
+                artifact_root=artifact_root,
+            )
+            return {"task_id": task_id}
+
+        self.daemon.command_registry.register(name, enqueue, **options)
+
+    def handler_for(self, command):
+        return self._handlers.get(command, command.handler)
+
+    def submit_request(self, command, parameters, *, deadline=None,
+                       artifact_root=None):
         with self.daemon.lock:
             if not self.daemon.accepting:
-                raise RemoteError("后台正在停止")
+                raise BusyError("Daemon is stopping")
             return self.submit(
                 command,
                 parameters,
                 deadline=deadline,
-                http_timeout=timeout,
                 artifact_root=artifact_root,
             )
 
-    def submit(self, command, parameters, *, internal=False, durable=None, deadline=None, http_timeout=None, artifact_root=None):
+    def submit(self, command, parameters, *, durable=None, deadline=None,
+               artifact_root=None):
         if not isinstance(command, str):
-            raise InputError("任务命令名必须是字符串")
+            raise InputError("Task command name must be a string")
         spec = self.daemon.command_registry.command(command)
-        if spec is None or (spec.internal_only and not internal) or command.startswith(("task.", "schedule.")) or command in {"daemon.stop", "command.list"}:
-            raise InputError("该命令不可作为业务任务提交")
+        if spec is None:
+            raise InputError("Command cannot be submitted as a task")
         if not isinstance(parameters, dict) or any(not isinstance(k, str) for k in parameters):
-            raise InputError("任务参数必须是 JSON 对象")
+            raise InputError("Task parameters must be a JSON object")
         try:
             parameters = json.loads(json.dumps(parameters, allow_nan=False))
+            validate_parameters(spec, parameters)
             inspect.signature(spec.handler).bind(**parameters)
         except (TypeError, ValueError) as exc:
-            raise InputError("任务参数无效") from exc
+            raise InputError("Invalid task parameters") from exc
         if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
-            raise InputError("任务截止时间无效")
-        if http_timeout is not None and (type(http_timeout) not in (int, float) or not math.isfinite(http_timeout) or http_timeout <= 0):
-            raise InputError("请求超时必须是有限正数")
+            raise InputError("Invalid task deadline")
         with self.lock:
             self._purge()
             if self.stopping.is_set() or not self.slots.acquire(blocking=False):
-                raise BusyError("后台正在停止或任务队列已满")
+                raise BusyError("Daemon is stopping or the task queue is full")
             task_id = uuid.uuid4().hex
             persisted = {k: v for k, v in parameters.items() if k not in spec.transient_fields}
             now = time.time()
@@ -240,7 +269,7 @@ class TasksModule:
                 "stage": "queued", "progress": None, "recovery": None, "attempt": 1,
                 "durable": spec.durable if durable is None else bool(durable),
                 "created_at": now, "updated_at": now, "completed_at": None,
-                "result": None, "error": None, "deadline": deadline, "http_timeout": http_timeout,
+                "result": None, "error": None, "deadline": deadline,
                 "artifact_root": str(Path(artifact_root).expanduser().absolute()) if artifact_root else None}
             try:
                 self._rows[task_id] = row
@@ -270,12 +299,12 @@ class TasksModule:
             self._update(task_id, state="running", stage="running", started_at=time.time())
             logger.info("task=%s command=%s started", task_id, spec.name)
             parameters = self._parameters[task_id]
-            result = spec.handler(**parameters)
+            result = self._handlers.get(spec.name, spec.handler)(**parameters)
             json.dumps(result, allow_nan=False)
             if context.cancelled.is_set():
-                raise CancelledError("任务已取消")
+                raise CancelledError("Task cancelled")
             if context.deadline is not None and time.time() >= context.deadline:
-                raise CancelledError("任务超过截止时间")
+                raise CancelledError("Task deadline exceeded")
             self._update(task_id, state="succeeded", stage="finished", result=result, completed_at=time.time())
             logger.info("task=%s command=%s succeeded", task_id, spec.name)
         except Interrupted:
@@ -289,7 +318,7 @@ class TasksModule:
             if self.stopping.is_set():
                 self._update(task_id, state="interrupted", completed_at=time.time())
                 return
-            error = {"type": type(exc).__name__, "message": str(exc) if isinstance(exc, ZjuError) else "任务执行失败",
+            error = {"type": type(exc).__name__, "message": str(exc) if isinstance(exc, ZjuError) else "Task failed",
                      "exit_code": getattr(exc, "exit_code", 1)}
             self._update(task_id, state="failed", stage="finished", error=error, completed_at=time.time())
             logger.error("task=%s command=%s failed reason=%s", task_id, spec.name, type(exc).__name__)
@@ -306,7 +335,7 @@ class TasksModule:
 
     def get(self, task_id):
         if not isinstance(task_id, str):
-            raise InputError("无效任务 ID")
+            raise InputError("Invalid task ID")
         with self.lock:
             self._purge()
             if task_id not in self._rows:
@@ -315,12 +344,12 @@ class TasksModule:
                         "AND json_extract(document,'$.username')=?",
                         (task_id, self.config.username)).fetchone()
                 if stored is None:
-                    raise InputError("任务不存在")
+                    raise InputError("Task not found")
                 return json.loads(stored[0])
             return deepcopy(self._rows[task_id])
     def list(self, command=None, state=None, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100 or state is not None and state not in TERMINAL | {"queued", "running"}:
-            raise InputError("任务筛选参数无效，limit 必须为 1–100")
+            raise InputError("Invalid task filter; limit must be between 1 and 100")
         with self.lock:
             self._purge()
             rows = [row for row in self._rows.values() if (command is None or row["command"] == command)
@@ -359,17 +388,17 @@ class TasksModule:
             context.stop_processes()
         return self.get(task_id)
 
-    def resume(self, task_id, *, internal=False):
+    def resume(self, task_id):
         with self.lock:
             row = self.get(task_id)
             spec = self.daemon.command_registry.command(row["command"])
-            if row["state"] != "interrupted" or not row["durable"] or spec is None or not spec.resumable or spec.version != row["version"] or (spec.internal_only and not internal):
-                raise InputError("任务状态、命令版本或恢复能力不允许恢复")
+            if row["state"] != "interrupted" or not row["durable"] or spec is None or not spec.resumable or spec.version != row["version"]:
+                raise InputError("Task cannot be resumed in its current state")
             previous = self._futures.get(task_id)
             if previous is not None and not previous.done():
-                raise BusyError("任务尚未退出")
+                raise BusyError("Task has not exited yet")
             if self.stopping.is_set() or not self.slots.acquire(blocking=False):
-                raise BusyError("后台正在停止或任务队列已满")
+                raise BusyError("Daemon is stopping or the task queue is full")
             self._parameters[task_id] = deepcopy(row["parameters"])
             self._rows[task_id] = row
             self._update(task_id, state="queued", completed_at=None, error=None, attempt=row["attempt"] + 1)
@@ -389,6 +418,7 @@ class TasksModule:
                     self.slots.release()
             contexts = tuple(self._contexts.values())
         for context in contexts:
+            context.cancelled.set()
             context.stop_processes()
 
     def close(self):

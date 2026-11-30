@@ -43,40 +43,40 @@ class SchedulesModule:
     def create_internal(self, command, parameters, interval, enabled=False, *,
                         schedule_id, resume_on_restart=False):
         if not isinstance(schedule_id, str) or not schedule_id:
-            raise InputError("内部计划 ID 无效")
+            raise InputError("Invalid internal schedule ID")
         return self._create(
             command,
             parameters,
             interval,
             enabled,
             schedule_id=schedule_id,
-            allow_internal=True,
             resume_on_restart=resume_on_restart,
         )
 
     def _create(self, command, parameters, interval, enabled=False, *,
-                schedule_id=None, allow_internal=False,
-                resume_on_restart=False):
+                schedule_id=None, resume_on_restart=False):
         if not isinstance(command, str):
-            raise InputError("计划命令名必须是字符串")
+            raise InputError("Schedule command name must be a string")
         if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0 or type(enabled) is not bool:
-            raise InputError("计划间隔或启用参数无效")
+            raise InputError("Invalid schedule interval or enabled flag")
         spec = self.daemon.command_registry.command(command)
-        if spec is None or (spec.internal_only and not allow_internal) or command.startswith(("task.", "schedule.")):
-            raise InputError("计划命令不存在或不可调度")
+        if spec is None:
+            raise InputError("Schedule command does not exist")
         if not isinstance(parameters, dict) or any(key in parameters for key in spec.transient_fields):
-            raise InputError("计划参数无效，不能持久保存瞬态字段")
+            raise InputError("Schedule parameters contain transient fields")
         try:
-            inspect.signature(spec.handler).bind(**parameters)
+            inspect.signature(self.daemon.tasks.handler_for(spec)).bind(
+                **parameters
+            )
             parameters = json.loads(json.dumps(parameters, allow_nan=False))
         except (ValueError, TypeError) as exc:
-            raise InputError("计划参数无效") from exc
+            raise InputError("Invalid schedule parameters") from exc
         with self.lock:
             if self.stopping.is_set():
-                raise BusyError("调度器正在停止")
+                raise BusyError("Scheduler is stopping")
             key = schedule_id or uuid.uuid4().hex
             if key in self._rows:
-                raise InputError("计划已存在")
+                raise InputError("Schedule already exists")
             row = {"id": key, "username": self.config.username, "command": command,
                    "parameters": parameters, "interval": float(interval), "enabled": enabled,
                    "version": spec.version, "current_task_id": None, "last_task_id": None,
@@ -91,7 +91,7 @@ class SchedulesModule:
     def get(self, schedule_id):
         with self.lock:
             if schedule_id not in self._rows:
-                raise InputError("计划不存在")
+                raise InputError("Schedule not found")
             return deepcopy(self._rows[schedule_id])
 
     def list(self):
@@ -105,10 +105,10 @@ class SchedulesModule:
         with self.lock:
             row = self._rows.get(schedule_id)
             if row is None:
-                raise InputError("计划不存在")
+                raise InputError("Schedule not found")
             spec = self.daemon.command_registry.command(row["command"])
             if self.stopping.is_set() or spec is None or spec.version != row["version"]:
-                raise InputError("计划命令版本无效或后台正在停止")
+                raise InputError("Schedule command version is invalid or daemon is stopping")
             if row["current_task_id"]:
                 task = self.daemon.tasks.get(row["current_task_id"])
                 if task["state"] in TERMINAL:
@@ -124,7 +124,7 @@ class SchedulesModule:
         with self.lock:
             row = self._rows.get(schedule_id)
             if row is None:
-                raise InputError("计划不存在")
+                raise InputError("Schedule not found")
             row["enabled"] = False
             self._save(row)
         return self.get(schedule_id)
@@ -133,7 +133,7 @@ class SchedulesModule:
         with self.lock:
             row = self.get(schedule_id)
             if row["enabled"] or row["current_task_id"] and self.daemon.tasks.get(row["current_task_id"])["state"] not in TERMINAL:
-                raise InputError("删除计划前须停用并等待当前轮结束")
+                raise InputError("Disable the schedule and wait for its current run before deleting it")
             with closing(sqlite3.connect(self.database)) as db, db:
                 db.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
             del self._rows[schedule_id]
@@ -141,7 +141,7 @@ class SchedulesModule:
 
     def set_next_delay(self, schedule_id, seconds):
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
-            raise InputError("等待时间必须是有限正数")
+            raise InputError("Delay must be a finite positive number")
         with self.lock:
             row = self._rows[schedule_id]
             row["next_delay"] = float(seconds)
@@ -152,18 +152,49 @@ class SchedulesModule:
     def set_interval(self, schedule_id, seconds):
         if (type(seconds) not in (int, float)
                 or not math.isfinite(seconds) or seconds <= 0):
-            raise InputError("计划间隔必须是有限正数")
+            raise InputError("Schedule interval must be a finite positive number")
         with self.lock:
-            row = self.get(schedule_id)
+            row = self._rows.get(schedule_id)
+            if row is None:
+                raise InputError("Schedule not found")
             row["interval"] = float(seconds)
+            self._save(row)
+        return self.get(schedule_id)
+
+    def update_command(self, schedule_id, command, parameters=None):
+        if not isinstance(command, str):
+            raise InputError("Schedule command name must be a string")
+        spec = self.daemon.command_registry.command(command)
+        if spec is None:
+            raise InputError("Schedule command does not exist")
+        parameters = {} if parameters is None else parameters
+        try:
+            inspect.signature(self.daemon.tasks.handler_for(spec)).bind(
+                **parameters
+            )
+            parameters = json.loads(json.dumps(parameters, allow_nan=False))
+        except (ValueError, TypeError) as exc:
+            raise InputError("Invalid schedule parameters") from exc
+        with self.lock:
+            row = self._rows.get(schedule_id)
+            if row is None:
+                raise InputError("Schedule not found")
+            row.update(
+                command=command,
+                parameters=parameters,
+                version=spec.version,
+                error=None,
+            )
             self._save(row)
         return self.get(schedule_id)
 
     def set_resume_on_restart(self, schedule_id, enabled=True):
         if type(enabled) is not bool:
-            raise InputError("恢复策略必须是布尔值")
+            raise InputError("Resume policy must be a boolean")
         with self.lock:
-            row = self.get(schedule_id)
+            row = self._rows.get(schedule_id)
+            if row is None:
+                raise InputError("Schedule not found")
             row["resume_on_restart"] = enabled
             self._save(row)
         return self.get(schedule_id)
@@ -178,7 +209,7 @@ class SchedulesModule:
                     task = self.daemon.tasks.get(row["current_task_id"])
                     if task["state"] == "interrupted":
                         if row["enabled"] and row.get("resume_on_restart", False):
-                            self.daemon.tasks.resume(task["id"], internal=True)
+                            self.daemon.tasks.resume(task["id"])
                         else:
                             row.update(enabled=False, error="interrupted_round")
                 self._save(row)
@@ -214,7 +245,7 @@ class SchedulesModule:
                     continue
                 try:
                     task_id = self.daemon.tasks.submit(row["command"], row["parameters"],
-                        internal=spec.internal_only, durable=True)
+                        durable=True)
                 except BusyError:
                     continue
                 except InputError:

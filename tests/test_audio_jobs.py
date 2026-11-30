@@ -126,7 +126,8 @@ class AudioCliTests(unittest.TestCase):
                 ]), 0)
                 self.assertEqual(json.loads(output.getvalue())["job_id"], "new-id")
                 request = call.call_args.args[0]
-                self.assertEqual(request["action"], "submit")
+                self.assertNotIn("action", request)
+                self.assertNotIn("username", request)
                 self.assertEqual(request["command"], "classroom.audio.download")
                 self.assertEqual(request["artifact_root"], str(self.root.resolve()))
                 wait.assert_not_called()

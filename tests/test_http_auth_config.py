@@ -8,12 +8,39 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from zju_cli.backend.modules.zjuam import CasFormParser, encrypt_password
-from zju_cli.shared.http import HttpSession
-from zju_cli.shared.config import Settings
-from zju_cli.shared.errors import ConfigError, RemoteError, SessionExpired
+from zju_cli.backend.modules.cas_http import CasHttpSession
+from zju_cli.shared.config import Settings, default_config_path, read_dotenv
+from zju_cli.shared.errors import ConfigError, RemoteError
 
 
 class HttpAuthConfigTests(unittest.TestCase):
+    def test_missing_dotenv_raises_config_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ConfigError):
+                read_dotenv(Path(directory) / "missing.env")
+
+    def test_dotenv_parser_handles_export_quotes_bom_and_invalid_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.env"
+            path.write_text(
+                "\ufeff# comment\n"
+                " ZJU_USER = student \n"
+                "export ZJU_PASS='secret value'\n"
+                'CC98_USERNAME="quoted"\n'
+                "EMPTY=\n"
+                "IGNORED_LINE\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                read_dotenv(path),
+                {
+                    "ZJU_USER": "student",
+                    "ZJU_PASS": "secret value",
+                    "CC98_USERNAME": "quoted",
+                    "EMPTY": "",
+                },
+            )
+
     def test_html_form_parser_selects_fm1_and_decodes_entities(self):
         form = CasFormParser()
         form.feed('<form action="/other"></form><form action="/cas/login?a=1&amp;b=2" id="fm1">'
@@ -24,39 +51,47 @@ class HttpAuthConfigTests(unittest.TestCase):
     def test_rsa_known_vector(self):
         self.assertEqual(encrypt_password("A", "ca1", "11"), "ae6")
 
-    def test_http_401_signals_expired_session(self):
-        session = HttpSession()
+    def test_http_error_is_returned_without_auth_interpretation(self):
+        session = CasHttpSession()
         session.opener = Mock()
         session.opener.open.side_effect = HTTPError("https://example/api?token=secret", 401, "error", {}, io.BytesIO())
-        with self.assertRaises(SessionExpired) as raised:
+        with self.assertRaises(HTTPError) as raised:
             session.request("https://example/api?token=secret")
-        self.assertNotIn("secret", str(raised.exception))
+        self.assertEqual(raised.exception.code, 401)
 
-    def test_http_timeout_hides_signed_url(self):
-        session = HttpSession()
+    def test_network_error_is_returned_without_auth_interpretation(self):
+        session = CasHttpSession()
         session.opener = Mock()
         session.opener.open.side_effect = URLError("https://example/api?token=secret")
-        with self.assertRaises(RemoteError) as raised:
+        with self.assertRaises(URLError):
             session.request("https://example/api?token=secret")
-        self.assertNotIn("secret", str(raised.exception))
 
-    def test_json_redirect_signals_expired_session(self):
-        session = HttpSession()
-        with patch.object(session, "request", return_value=(200, b"<html>", "https://zjuam.zju.edu.cn/cas/login")):
-            with self.assertRaises(SessionExpired):
-                session.json("https://example/api")
+    def test_json_returns_final_url_without_auth_interpretation(self):
+        session = CasHttpSession()
+        raw = json.dumps({"ok": True}).encode()
+        final = "https://zjuam.zju.edu.cn/cas/login"
+        with patch.object(session, "request", return_value=(200, raw, final)):
+            self.assertEqual(
+                session.json("https://example/api"),
+                (200, {"ok": True}, final),
+            )
 
     def test_empty_204_is_successful_mutation(self):
-        session = HttpSession()
+        session = CasHttpSession()
         with patch.object(session, "request", return_value=(204, b"", "https://example/api")):
-            self.assertEqual(session.json("https://example/api", method="PUT", body={}), (204, {}))
+            self.assertEqual(
+                session.json("https://example/api", method="PUT", body={}),
+                (204, {}, "https://example/api"),
+            )
 
-    def test_json_token_error_signals_expired_session(self):
-        session = HttpSession()
+    def test_json_does_not_interpret_token_messages(self):
+        session = CasHttpSession()
         raw = json.dumps({"msg": "未传入token"}).encode()
         with patch.object(session, "request", return_value=(200, raw, "https://example/api")):
-            with self.assertRaises(SessionExpired):
-                session.json("https://example/api")
+            self.assertEqual(
+                session.json("https://example/api"),
+                (200, {"msg": "未传入token"}, "https://example/api"),
+            )
 
     def test_environment_overrides_dotenv_for_all_settings(self):
         with tempfile.TemporaryDirectory() as directory, patch("zju_cli.shared.config.Path.home", return_value=Path(directory)):
@@ -68,14 +103,20 @@ class HttpAuthConfigTests(unittest.TestCase):
             self.assertEqual(settings.timeout_seconds, 15)
             self.assertNotIn("private", repr(settings))
 
-    def test_default_credentials_are_loaded_from_zju_cli_directory(self):
+    def test_default_credentials_are_loaded_from_secrets_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            credentials = home / ".secrets" / "zju-cli" / ".env"
+            with patch("zju_cli.shared.config.Path.home", return_value=home), \
+                 patch.dict(os.environ, {}, clear=True):
+                credentials = default_config_path()
+            self.assertEqual(
+                credentials,
+                home / ".secrets" / "zju-cli" / ".env",
+            )
             credentials.parent.mkdir(parents=True)
             credentials.write_text("ZJU_USER=student\nZJU_PASS=sample\n", encoding="utf-8")
             with patch("zju_cli.shared.config.Path.home", return_value=home), \
-                 patch("zju_cli.shared.config.Path.cwd", return_value=home), patch.dict(os.environ, {}, clear=True):
+                 patch.dict(os.environ, {}, clear=True):
                 settings = Settings.load()
             self.assertEqual(settings.username, "student")
             self.assertEqual(settings.password, "sample")
@@ -87,16 +128,14 @@ class HttpAuthConfigTests(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=True), self.assertRaises(ConfigError):
                 Settings.load(config)
 
-    def test_detached_config_loads_without_working_directory_env(self):
+    def test_working_directory_dotenv_is_not_an_implicit_source(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            credentials = home / ".secrets" / "zju-cli" / ".env"
-            credentials.parent.mkdir(parents=True)
-            credentials.write_text("ZJU_USER=student\nZJU_PASS=sample\n", encoding="utf-8")
             working = home / "worker"
             working.mkdir()
             (working / ".env").write_text("ZJU_USER=other\nZJU_PASS=other\n", encoding="utf-8")
             with patch("zju_cli.shared.config.Path.home", return_value=home), \
-                 patch("zju_cli.shared.config.Path.cwd", return_value=working), patch.dict(os.environ, {}, clear=True):
-                self.assertEqual(Settings.load().username, "other")
-                self.assertEqual(Settings.load(load_cwd=False).username, "student")
+                 patch("zju_cli.shared.config.Path.cwd", return_value=working), \
+                 patch.dict(os.environ, {}, clear=True), \
+                 self.assertRaises(ConfigError):
+                Settings.load()

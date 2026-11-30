@@ -6,20 +6,26 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from zju_cli.backend.modules.courses import AttendanceAdapter
+from zju_cli.backend.modules.courses import (
+    AutosignAdapter,
+    AutosignClient,
+    AutosignCoordinator,
+    AutosignNotifications,
+    NextRun,
+    distance,
+    estimate_position,
+    validate_config,
+)
 from zju_cli.shared.config import Settings
 from zju_cli.shared.errors import AuthenticationError, ConfigError, InputError, RemoteError, SessionExpired
 from zju_cli.backend.command_registry import CommandRegistry
 from zju_cli.backend.modules.schedules import SchedulesModule
 from zju_cli.backend.modules.tasks import TasksModule
-from zju_cli.backend.modules.autosign import NextRun
 from zju_cli.shared.records import RecordStore as JobRecords
-from zju_cli.backend.modules.autosign import AutosignModule, AttendanceService, AttendanceNotifications
-from zju_cli.shared.attendance_state import offline_view
-from zju_cli.shared.attendance_config import distance, estimate_position, validate_config
+from zju_cli.frontend.cli import _offline_autosign_view as offline_view
 
 
-class AttendanceRuntime(CommandRegistry):
+class AutosignRuntime(CommandRegistry):
     def __init__(self, root):
         super().__init__()
         self.command_registry = self
@@ -28,8 +34,9 @@ class AttendanceRuntime(CommandRegistry):
         self.tasks = TasksModule(self, self.config)
         self.schedules = SchedulesModule(self, self.config)
         self.service = None
-        self.register("autosign.check", self.check, mode="job", durable=True,
-                      resumable=True, internal_only=True)
+        self.register(
+            "courses.autosign.check", self.check, mode="job", durable=True,
+                      resumable=True)
 
     def check(self):
         result = self.service.check()
@@ -46,68 +53,62 @@ def activity(activity_id="1", **changes):
             "is_radar":False,"is_expired":False,"rollcall_status":"in_progress","status":"absent", **changes}
 
 
-class AutosignSessionTests(unittest.TestCase):
+class AutosignClientTests(unittest.TestCase):
     def setUp(self):
-        self.module = AutosignModule.__new__(AutosignModule)
-        self.module.config = Settings("account", "password")
-        self.module.daemon = Mock()
-        self.module._session = None
         self.first, self.second = Mock(), Mock()
-        self.module.daemon.zjuam.courses.side_effect = [self.first, self.second]
+        self.sessions = Mock(side_effect=[self.first, self.second])
         self.adapter = Mock()
         self.adapter.activities.return_value = []
-        self.module.daemon.courses.attendance_adapter.return_value = self.adapter
+        self.client = AutosignClient(
+            self.sessions,
+            30,
+            adapter_factory=lambda session, check: self.adapter,
+        )
 
     def test_rounds_reuse_private_session(self):
         for _ in range(3):
-            self.module._attendance_adapter().activities()
-        self.module.daemon.zjuam.courses.assert_called_once_with(
-            self.module.config.timeout_seconds)
-        self.module.daemon.courses.attendance_adapter.assert_called_with(session=self.first)
+            self.client.activities()
+        self.sessions.assert_called_once_with(30)
         self.first.close.assert_not_called()
 
     def test_expiration_discards_session_and_discovery_refreshes_once(self):
         self.adapter.activities.side_effect = [SessionExpired("expired"), [], []]
-        service = AttendanceService.__new__(AttendanceService)
-        service.adapter_factory = self.module._attendance_adapter
-        service._discover()
-        service._discover()
-        self.assertEqual(self.module.daemon.zjuam.courses.call_count, 2)
+        with self.assertRaises(SessionExpired):
+            self.client.activities()
         self.first.close.assert_called_once_with()
-        self.assertIs(self.module._session, self.second)
+        self.client.activities()
+        self.client.activities()
+        self.assertEqual(self.sessions.call_count, 2)
+        self.assertIs(self.client._session, self.second)
 
     def test_expired_write_is_not_replayed(self):
         self.adapter.number.side_effect = SessionExpired("expired")
         with self.assertRaises(SessionExpired):
-            self.module._attendance_adapter().number("1", "1234")
+            self.client.number("1", "1234")
         self.adapter.number.assert_called_once_with("1", "1234")
-        self.assertIsNone(self.module._session)
+        self.assertIsNone(self.client._session)
 
     def test_close_releases_private_session(self):
-        self.module._attendance_adapter()
-        self.module.service = Mock()
-        self.module.service.lock = threading.Lock()
-        self.module.notifications = Mock()
-        self.module.close()
+        self.client.activities()
+        self.client.close()
         self.first.close.assert_called_once_with()
-        self.assertIsNone(self.module._session)
+        self.assertIsNone(self.client._session)
 
 
-class AttendanceTests(unittest.TestCase):
+class AutosignTests(unittest.TestCase):
     def setUp(self):
         self.temporary=tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.database=Path(self.temporary.name)/"scheduler.sqlite3"
-        self.runtime=AttendanceRuntime(self.temporary.name)
+        self.runtime=AutosignRuntime(self.temporary.name)
         self.addCleanup(self.runtime.close)
         self.adapter=Mock()
         self.adapter.activities.return_value=[]
         self.adapter.code.return_value=None
         self.adapter.confirmed.return_value=False
         self.adapter.number.return_value={"confirmed":True}
-        self.factory=Mock(return_value=self.adapter)
         self.notifications=Mock()
-        self.service=AttendanceService(self.runtime,"account",self.factory,notifications=self.notifications)
+        self.service=AutosignCoordinator(self.runtime,"account",self.adapter,notifications=self.notifications)
         self.runtime.service=self.service
         self.service.restore()
 
@@ -117,7 +118,7 @@ class AttendanceTests(unittest.TestCase):
     def test_disabled_and_read_only_discovery_never_write(self):
         self.adapter.activities.return_value=[activity()]
         self.service.check()
-        self.factory.assert_not_called()
+        self.adapter.activities.assert_not_called()
         self.service.check(read_only=True)
         self.assertEqual(self.state()["state"],"discovered")
         self.adapter.number.assert_not_called()
@@ -142,7 +143,7 @@ class AttendanceTests(unittest.TestCase):
         self.assertEqual(self.service.history("2000-01-01")["query_count"],2)
         self.service.stop();self.service.start()
         self.assertEqual(self.service.history()["query_count"],2)
-        restarted=AttendanceService(self.runtime,"account",self.factory)
+        restarted=AutosignCoordinator(self.runtime,"account",self.adapter)
         self.assertEqual(restarted.history()["query_count"],0)
 
     def test_platform_existing_expired_ended_and_unknown(self):
@@ -208,9 +209,9 @@ class AttendanceTests(unittest.TestCase):
         self.service.start();self.service.check()
         self.assertEqual(self.state()["state"],"pending_verification")
         self.runtime.close()
-        runtime=AttendanceRuntime(self.temporary.name)
+        runtime=AutosignRuntime(self.temporary.name)
         self.addCleanup(runtime.close)
-        restored=AttendanceService(runtime,"account",self.factory)
+        restored=AutosignCoordinator(runtime,"account",self.adapter)
         runtime.service=restored;restored.restore()
         restored.check()
         self.adapter.number.assert_called_once()
@@ -252,10 +253,10 @@ class AttendanceTests(unittest.TestCase):
 
     def test_auth_failure_and_read_expiry(self):
         self.service.start()
-        self.factory.side_effect=AuthenticationError("password")
+        self.adapter.activities.side_effect=AuthenticationError("password")
         self.service.check()
         self.assertEqual(self.service.status()["error"],"authentication_failed")
-        self.factory.side_effect=None
+        self.adapter.activities.side_effect=None
         self.adapter.activities.side_effect=[SessionExpired("expired"),[]]
         self.service.check()
         self.assertIsNone(self.service.status()["error"])
@@ -349,13 +350,13 @@ class AttendanceTests(unittest.TestCase):
         self.service.start();self.service.start()
         self.assertEqual(len(self.runtime.schedules.list()),1)
         self.service.shutdown();self.runtime.close()
-        runtime=AttendanceRuntime(self.temporary.name);self.addCleanup(runtime.close)
-        restored=AttendanceService(runtime,"account",self.factory)
+        runtime=AutosignRuntime(self.temporary.name);self.addCleanup(runtime.close)
+        restored=AutosignCoordinator(runtime,"account",self.adapter)
         runtime.service=restored;restored.restore()
         self.assertTrue(restored.status()["enabled"])
         restored.stop();runtime.close()
-        runtime2=AttendanceRuntime(self.temporary.name);self.addCleanup(runtime2.close)
-        stopped=AttendanceService(runtime2,"account",self.factory)
+        runtime2=AutosignRuntime(self.temporary.name);self.addCleanup(runtime2.close)
+        stopped=AutosignCoordinator(runtime2,"account",self.adapter)
         runtime2.service=stopped;stopped.restore()
         self.assertFalse(stopped.status()["enabled"])
         self.assertFalse(runtime2.schedules.get("autosign")["enabled"])
@@ -372,7 +373,7 @@ class AttendanceTests(unittest.TestCase):
         self.service.check()
         self.assertEqual(self.service.history()["query_count"], 1)
 
-    def test_notification_failure_does_not_change_completed_attendance(self):
+    def test_notification_failure_does_not_change_completed_sign(self):
         self.notifications.publish.side_effect=RuntimeError("token=secret")
         self.adapter.activities.return_value=[activity()]
         self.adapter.code.return_value="1234"
@@ -384,33 +385,42 @@ class AttendanceTests(unittest.TestCase):
         self.service.start()
         self.adapter.activities.return_value=[activity(status="on_call_fine")]
         self.service.check();self.runtime.close()
-        with patch("zju_cli.shared.runtime.runtime_dir",return_value=Path(self.temporary.name)), \
-             patch("zju_cli.shared.storage.default_data_dir",return_value=Path(self.temporary.name)):
+        with patch("zju_cli.frontend.cli.default_data_dir", return_value=Path(self.temporary.name)):
             self.assertTrue(offline_view("status")["enabled"])
             self.assertEqual(len(offline_view("history")["events"]),1)
             self.assertEqual(offline_view("history",{"date":"2000-01-01"}),{"query_count":0,"events":[]})
             self.assertFalse(offline_view("stop")["enabled"])
 
 
-class AttendanceTransportTests(unittest.TestCase):
+class AutosignTransportTests(unittest.TestCase):
+    def test_write_401_signals_expired_session(self):
+        session = Mock()
+        session.request.return_value = (
+            401,
+            b"",
+            "https://courses.zju.edu.cn/api/answer",
+        )
+        with self.assertRaises(SessionExpired):
+            AutosignAdapter(session).sign_number("1", "1234")
+
     def test_json_is_parsed_and_http200_error_is_not_success(self):
         session=Mock()
         session.request.return_value=(200,b'{"error_code":"wrong_number_code","number_code":"1234"}',"https://courses.zju.edu.cn/api/answer")
-        adapter=AttendanceAdapter(session)
-        result=adapter.number("1","1234")
+        adapter=AutosignAdapter(session)
+        result=adapter.sign_number("1","1234")
         self.assertTrue(result["wrong_code"])
         self.assertFalse(result["confirmed"])
         self.assertNotIn("number_code",result)
         session.request.return_value=(200,b'{"status":"on_call"}',"https://courses.zju.edu.cn/api/answer")
-        self.assertTrue(adapter.number("1","1234")["confirmed"])
+        self.assertTrue(adapter.sign_number("1","1234")["confirmed"])
         self.assertEqual(session.request.call_count,2)
 
     def test_code_requires_actual_usable_json_field(self):
-        session=Mock();adapter=AttendanceAdapter(session)
+        session=Mock();adapter=AutosignAdapter(session)
         for value,expected in (({"number_code":"0123"},"0123"),({"number_code":1234},"1234"),
                                ({"number_code":123},None),({},None),({"number_code":None},None)):
-            session.json.return_value=(200,value)
-            self.assertEqual(adapter.code("1"),expected)
+            session.json.return_value=(200,value,"https://courses.zju.edu.cn/api")
+            self.assertEqual(adapter.number_code("1"),expected)
 
     def test_geometry_and_invalid_config(self):
         self.assertIsNone(estimate_position([([120,30],100)]*3))
@@ -427,7 +437,7 @@ class NotificationTests(unittest.TestCase):
             event={"event_id":"event-1","confirmed_at":"2026-10-23T12:00:00+08:00", "course":"c",
                 "title":"t","activity_id":"1","type":"number","final_status":"success","source":"tool"}
             records.put("n","1",{"state":"success"},event=event)
-            notifier=AttendanceNotifications(records,"n",Path(temporary),lambda:validate_config({"desktop":False}))
+            notifier=AutosignNotifications(records,"n",Path(temporary),lambda:validate_config({"desktop":False}))
             try:
                 with patch.object(records,"exported",side_effect=OSError("disk")):
                     with self.assertRaises(OSError):notifier.export()
@@ -444,10 +454,10 @@ class NotificationTests(unittest.TestCase):
             desktop=Mock(side_effect=RuntimeError("private-webhook-token"))
             ding=Mock(side_effect=TimeoutError("private-webhook-token"))
             config=validate_config({"dingtalk":{"webhook":"https://oapi.dingtalk.com/robot/send?access_token=hidden"}})
-            notifier=AttendanceNotifications(records,"n",Path(temporary),lambda:config,desktop=desktop,ding=ding)
+            notifier=AutosignNotifications(records,"n",Path(temporary),lambda:config,desktop=desktop,ding=ding)
             notice={"event_id":"one","message":"签到完成"}
             try:
-                with patch("zju_cli.backend.modules.autosign.os.name","nt"):
+                with patch("zju_cli.backend.modules.courses.autosign.os.name","nt"):
                     notifier.publish([notice]);notifier.queue.join()
                     notifier.publish([notice]);notifier.queue.join()
                 desktop.assert_called_once();ding.assert_called_once()
@@ -459,9 +469,9 @@ class NotificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             records=JobRecords(Path(temporary)/"scheduler.sqlite3")
             desktop=Mock()
-            notifier=AttendanceNotifications(records,"n",Path(temporary),lambda:validate_config(),desktop=desktop)
+            notifier=AutosignNotifications(records,"n",Path(temporary),lambda:validate_config(),desktop=desktop)
             try:
-                with patch("zju_cli.backend.modules.autosign.os.name","posix"):
+                with patch("zju_cli.backend.modules.courses.autosign.os.name","posix"):
                     notifier.publish([{"event_id":"one","message":"需要输入"}]);notifier.queue.join()
                 desktop.assert_not_called()
                 self.assertTrue(records.get("n:notifications","one")["attempted"])

@@ -42,6 +42,31 @@ def wait_task(runtime, task_id, timeout=3):
 
 
 class TasksSpecTests(unittest.TestCase):
+    def test_task_wait_wakes_immediately_on_cancel(self):
+        with TemporaryDirectory() as root:
+            runtime = Runtime(root)
+            entered = threading.Event()
+
+            def blocking():
+                context = current_task.get()
+                entered.set()
+                context.wait(30)
+                return {}
+
+            runtime.register("blocking", blocking)
+            try:
+                task_id = runtime.tasks.submit("blocking", {})
+                self.assertTrue(entered.wait(3))
+                started = time.monotonic()
+                runtime.tasks.cancel(task_id)
+                self.assertEqual(
+                    wait_task(runtime, task_id)["state"],
+                    "cancelled",
+                )
+                self.assertLess(time.monotonic() - started, 1)
+            finally:
+                runtime.close()
+
     def test_restore_only_writes_interrupted_tasks_for_current_account(self):
         with TemporaryDirectory() as root:
             database = Path(root) / "tasks.sqlite3"
@@ -126,11 +151,11 @@ class TasksSpecTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             runtime = Runtime(root)
             runtime.register(
-                "autosign.check", lambda: {}, mode="job",
-                durable=True, resumable=True, internal_only=True)
+                "courses.autosign.check", lambda: {}, mode="job",
+                durable=True, resumable=True)
             try:
                 runtime.schedules.create_internal(
-                    "autosign.check", {}, 60,
+                    "courses.autosign.check", {}, 60,
                     schedule_id="autosign")
                 self.assertTrue(runtime.schedules.enable("autosign")["enabled"])
                 self.assertFalse(runtime.schedules.disable("autosign")["enabled"])
@@ -309,15 +334,29 @@ class TasksSpecTests(unittest.TestCase):
                 release.set()
                 runtime.close()
 
-    def test_internal_commands_and_invalid_parameters_are_rejected(self):
+    def test_task_commands_are_not_internal_and_invalid_parameters_are_rejected(self):
         with TemporaryDirectory() as root:
             runtime = Runtime(root)
-            runtime.register("internal", lambda: {}, internal_only=True)
+            runtime.register("available", lambda: {})
             runtime.register("required", lambda x: {})
+            runtime.register(
+                "typed",
+                lambda value: {"value": value},
+                parameters_schema={"value": int},
+            )
             try:
-                for command, values in (("internal", {}), ("required", {}), ("missing", {})):
+                task_id = runtime.tasks.submit("available", {})
+                self.assertEqual(wait_task(runtime, task_id)["state"], "succeeded")
+                for command, values in (("required", {}), ("missing", {})):
                     with self.assertRaises(InputError):
                         runtime.tasks.submit(command, values)
+                with self.assertRaises(InputError):
+                    runtime.tasks.submit("typed", {"value": "1"})
+                typed_id = runtime.tasks.submit("typed", {"value": 1})
+                self.assertEqual(
+                    wait_task(runtime, typed_id)["result"],
+                    {"value": 1},
+                )
                 with self.assertRaises(InputError):
                     runtime.tasks.list(limit=0)
             finally:

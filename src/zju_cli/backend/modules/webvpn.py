@@ -1,10 +1,13 @@
 """Independent route clients; all authentication stays in the daemon."""
+import logging
 import threading
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 import httpx
 
 from zju_cli.shared.errors import AuthenticationError, InputError
+
+logger = logging.getLogger(__name__)
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 try:
@@ -29,7 +32,7 @@ def encrypt(prefix, plaintext):
 def convert_url(url):
     u = urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
-        raise ValueError("仅支持不含用户信息的 http/https 地址")
+        raise ValueError("Only HTTP/HTTPS URLs without user information are supported")
     if u.hostname == "webvpn.zju.edu.cn" and u.scheme == "https" and u.port in (None, 443):
         return url
     port = u.port
@@ -57,7 +60,7 @@ class WebVPN:
         parser = Inputs(); parser.feed(page.text)
         csrf = parser.values.get("_csrf")
         if not csrf:
-            raise RuntimeError("WebVPN 登录失败：无法获取 CSRF token")
+            raise RuntimeError("WebVPN login failed: CSRF token not found")
         response = self.client.post(BASE + "/do-login", data={"_csrf": csrf, "auth_type": "local", "sms_code": "", "captcha": "", "needCaptcha": "false", "captcha_id": parser.values.get("captcha_id", ""), "username": username, "password": encrypt(PWD_KEY, password)})
         response.raise_for_status(); result = response.json()
         if result.get("error") == "NEED_CONFIRM":
@@ -65,8 +68,8 @@ class WebVPN:
             response.raise_for_status(); result = response.json()
         if not result.get("success"):
             if result.get("error") == "CAPTCHA_FAILED":
-                raise RuntimeError("WebVPN 登录需要验证码，请在浏览器登录 WebVPN 或使用其他网络后重试")
-            raise RuntimeError("WebVPN 登录失败，请检查账号或网络")
+                raise RuntimeError("WebVPN login requires a captcha; sign in through a browser or use another network")
+            raise RuntimeError("WebVPN login failed; check the account and network")
         self.logged_in = True
 
     def close(self):
@@ -94,10 +97,10 @@ class WebVPNClient:
     def request(self, method, url, **kwargs):
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-            raise InputError("仅支持不含用户信息的 http/https 地址")
+            raise InputError("Only HTTP/HTTPS URLs without user information are supported")
         with self.lock:
             if self.closed:
-                raise InputError("访问客户端已关闭")
+                raise InputError("Access client is closed")
             if self.route == "vpn":
                 self.use_vpn()
                 return self.vpn.client.request(method, convert_url(url), **kwargs)
@@ -132,10 +135,10 @@ class WebVPNModule:
 
     def open_client(self, mode="auto", timeout=30):
         if mode not in {"auto", "direct", "vpn"}:
-            raise InputError("无效 WebVPN 模式")
+            raise InputError("Invalid WebVPN mode")
         with self.lock:
             if self.closed:
-                raise InputError("WebVPN 模块已关闭")
+                raise InputError("WebVPN module is closed")
             client = WebVPNClient(self.config, mode, timeout)
             self.clients.append(client)
             return client

@@ -33,7 +33,7 @@ class MediaTests(unittest.TestCase):
         process.poll.return_value = None
         with tempfile.TemporaryDirectory() as directory, patch("zju_cli.backend.modules.classroom.subprocess.Popen", return_value=process), \
              patch("zju_cli.backend.modules.classroom.time.monotonic", side_effect=[0, 2]):
-            with self.assertRaisesRegex(LocalFileError, "超过"):
+            with self.assertRaisesRegex(LocalFileError, "exceeded"):
                 extract_audio("https://example/video", Path(directory) / "output.m4a", timeout=1)
         process.terminate.assert_called_once()
         process.wait.assert_called_once_with(timeout=5)

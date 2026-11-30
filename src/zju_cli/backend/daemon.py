@@ -4,9 +4,7 @@ import logging
 import threading
 import time
 
-from zju_cli.shared.errors import InputError, RemoteError
 from zju_cli.backend.command_registry import CommandRegistry
-from zju_cli.backend.modules.autosign import AutosignModule
 from zju_cli.backend.modules.classroom import ClassroomModule
 from zju_cli.backend.modules.courses import CoursesModule
 from zju_cli.backend.modules.schedules import SchedulesModule
@@ -14,6 +12,7 @@ from zju_cli.backend.modules.tasks import TasksModule, current_task
 from zju_cli.backend.modules.zjuam import ZjuamModule
 from zju_cli.backend.modules.webvpn import WebVPNModule
 from zju_cli.backend.modules.cc98 import Cc98Module
+from zju_cli.shared.plugins import discover_plugins
 from zju_cli.shared.storage import default_data_dir
 
 logger = logging.getLogger(__name__)
@@ -29,20 +28,27 @@ class Daemon:
         self.accepting = False
         self._closed = False
         self._modules = []
+        self.plugins = discover_plugins()
+        self.cas_seed = None
         try:
             self._attach("tasks", TasksModule)
             self._attach("schedules", SchedulesModule)
             self._attach("zjuam", lambda daemon, config: ZjuamModule(daemon, config, auth=auth))
+            self.cas_seed = self.zjuam.new_session(
+                self.config.timeout_seconds)
             self._attach("webvpn", WebVPNModule)
             self._attach("courses", CoursesModule)
             self._attach("classroom", ClassroomModule)
-            self._attach("autosign", AutosignModule)
+            for plugin in self.plugins:
+                self._attach(plugin.name, plugin.create_module)
             self._attach("cc98", Cc98Module)
+            seed, self.cas_seed = self.cas_seed, None
+            seed.close()
             self.command_registry.register("daemon.status", self.status)
-            self.command_registry.register("daemon.stop", self.stop_command)
             self.command_registry.register(
                 "command.list", self.command_registry.command_list)
-            self.autosign.restore()
+            self.courses.restore()
+            self.cc98.restore()
             self.schedules.restore()
             self.command_registry.close_registration()
             self.accepting = True
@@ -61,61 +67,21 @@ class Daemon:
     def task(self):
         context = current_task.get()
         if context is None:
-            raise RuntimeError("当前没有运行中的任务")
+            raise RuntimeError("No task is currently running")
         return context
 
-    def report_progress(self, message):
-        logger.debug("task progress")
-
-    def _authorize(self, username):
-        if username != self.config.username:
-            raise RemoteError("后台绑定其他主账号，请先停止后台")
-
     def handle_rpc(self, message):
-        """Route one authenticated RPC message and report whether to stop serving."""
-        if not isinstance(message, dict):
-            raise InputError("后台请求格式无效")
-        action = message.get("action")
+        """Route one local RPC message."""
+        command = message.get("command")
         parameters = message.get("parameters", {})
-        shutdown = False
-        if action == "stop":
-            self.begin_stop()
-            result = {"running": False}
-            shutdown = True
-        elif action == "submit":
-            task_id = self.tasks.submit_request(
-                message.get("command"),
-                parameters,
-                username=message.get("username"),
-                timeout=message.get("timeout"),
-                artifact_root=message.get("artifact_root"),
-            )
-            result = {"task_id": task_id}
-        elif action == "command":
-            command = message.get("command")
-            username = message.get("username")
-            if username is None and command in {
-                    "zjuam.status", "webvpn.status", "daemon.status",
-                    "daemon.stop", "command.list", "autosign.status",
-                    "autosign.list", "autosign.history", "autosign.stop"}:
-                username = self.config.username
-            self._authorize(username)
-            result = self.command_registry.dispatch(command, parameters)
-            shutdown = command == "daemon.stop"
-        elif action == "command.list":
-            result = self.command_registry.command_list()
-        elif action == "status":
-            result = self.status()
-        else:
-            raise RemoteError("未知后台操作")
-        return result, shutdown
+        return self.command_registry.dispatch(
+            command,
+            parameters,
+            artifact_root=message.get("artifact_root"),
+        )
 
     def status(self):
         return {"running": True, "accepting": self.accepting}
-
-    def stop_command(self):
-        self.begin_stop()
-        return {"running": False}
 
     def begin_stop(self):
         with self.lock:
@@ -132,6 +98,9 @@ class Daemon:
             return
         self._closed = True
         self.begin_stop()
+        seed, self.cas_seed = self.cas_seed, None
+        if seed is not None:
+            seed.close()
         tasks = getattr(self, "tasks", None)
         if tasks:
             tasks.close()

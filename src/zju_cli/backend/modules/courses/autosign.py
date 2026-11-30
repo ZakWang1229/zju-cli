@@ -1,9 +1,184 @@
-"""Attendance policy uses courses; its rounds run through schedules and tasks."""
+"""Automatic sign-in policy for the Courses site."""
+import base64
+from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import threading
 import time
+import uuid
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+from xml.sax.saxutils import escape
 
-from zju_cli.shared.errors import InputError
+from .adapter import (
+    COURSES,
+    CoursesHttpClient,
+    _is_login_redirect,
+    _raise_http_error,
+    identifier,
+    required_list,
+)
+from zju_cli.shared.errors import (
+    AuthenticationError,
+    ConfigError,
+    InputError,
+    RemoteError,
+    SessionExpired,
+)
 from zju_cli.shared.records import RecordStore
+
+logger = logging.getLogger(__name__)
+ROLLCALL_SUCCESS = {"on_call", "on_call_fine"}
+
+
+def rollcall_completed(value):
+    return any(
+        value.get(key) in ROLLCALL_SUCCESS
+        for key in ("status", "status_name")
+    )
+
+
+POINTS = [
+    [120.089136, 30.302331],
+    [120.085042, 30.30173],
+    [120.077135, 30.305142],
+    [120.122176, 30.261555],
+    [120.123853, 30.262544],
+    [120.120344, 30.263907],
+    [120.126008, 30.192908],
+    [120.195939, 30.272068],
+    [120.198193, 30.270419],
+    [120.124267, 30.19139],
+    [120.124001, 30.265735],
+    [120.073427, 30.299757],
+]
+DEFAULT = {
+    "interval": 4,
+    "desktop": True,
+    "notification_timeout": 5,
+    "radar": {
+        "location": POINTS[0],
+        "candidates": POINTS,
+        "estimate": True,
+        "max_attempts": 14,
+    },
+    "dingtalk": None,
+}
+
+
+def validate_config(value=None):
+    if value is None:
+        value = {}
+    if not isinstance(value, dict) or set(value) - set(DEFAULT):
+        raise ConfigError("Invalid autosign configuration fields")
+    config = deepcopy(DEFAULT)
+    config.update(value)
+    if not isinstance(config["radar"], dict) or set(config["radar"]) - set(DEFAULT["radar"]):
+        raise ConfigError("Invalid radar configuration fields")
+    config["radar"] = {**deepcopy(DEFAULT["radar"]), **config["radar"]}
+    for key in ("interval", "notification_timeout"):
+        number = config[key]
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, (int, float))
+            or not math.isfinite(number)
+            or number <= 0
+            or number > 86400
+        ):
+            raise ConfigError("Polling interval and notification timeout must be finite positive numbers")
+    if config["notification_timeout"] > 30 or not isinstance(config["desktop"], bool):
+        raise ConfigError("Invalid desktop notification settings; timeout must not exceed 30 seconds")
+    radar = config["radar"]
+    if (
+        not isinstance(radar["estimate"], bool)
+        or type(radar["max_attempts"]) is not int
+        or not 1 <= radar["max_attempts"] <= 32
+    ):
+        raise ConfigError("Radar attempts must be between 1 and 32")
+    if not isinstance(radar["candidates"], list) or len(radar["candidates"]) > 30:
+        raise ConfigError("At most 30 radar candidate locations are allowed")
+    points = ([radar["location"]] if radar["location"] is not None else []) + radar["candidates"]
+    for point in points:
+        if (
+            not isinstance(point, (list, tuple))
+            or len(point) != 2
+            or any(type(number) not in (float, int) or not math.isfinite(number) for number in point)
+            or not -180 <= point[0] <= 180
+            or not -90 <= point[1] <= 90
+        ):
+            raise ConfigError("Radar locations must contain valid latitude and longitude")
+    dingtalk = config["dingtalk"]
+    if dingtalk is not None:
+        if not isinstance(dingtalk, dict) or set(dingtalk) - {"webhook", "secret"}:
+            raise ConfigError("Invalid DingTalk configuration")
+        if not isinstance(dingtalk.get("webhook"), str) or not isinstance(dingtalk.get("secret", ""), str):
+            raise ConfigError("DingTalk webhook and secret must be strings")
+        url = urlsplit(dingtalk.get("webhook", ""))
+        if (
+            url.scheme != "https"
+            or url.hostname != "oapi.dingtalk.com"
+            or url.path != "/robot/send"
+            or url.username
+            or url.password
+        ):
+            raise ConfigError("Invalid DingTalk webhook URL")
+    return config
+
+
+def distance(point, other):
+    lon, lat, x, y = map(math.radians, (*point, *other))
+    h = math.sin((lat - y) / 2) ** 2 + math.cos(lat) * math.cos(y) * math.sin((lon - x) / 2) ** 2
+    return 6372999.26 * 2 * math.asin(math.sqrt(min(1, max(0, h))))
+
+
+def estimate_position(samples):
+    samples = [
+        (tuple(point), float(observed))
+        for point, observed in samples
+        if type(observed) in (int, float) and math.isfinite(observed) and observed > 0
+    ]
+    if len({point for point, _ in samples}) < 3:
+        return None
+    point = [sum(sample[0][index] for sample in samples) / len(samples) for index in (0, 1)]
+    for _ in range(30):
+        aa = ab = bb = ar = br = 0.0
+        for known, observed in samples:
+            base = distance(point, known)
+            a = (distance([point[0] + 1e-6, point[1]], known) - base) / 1e-6
+            b = (distance([point[0], point[1] + 1e-6], known) - base) / 1e-6
+            residual = observed - base
+            aa += a * a
+            ab += a * b
+            bb += b * b
+            ar += a * residual
+            br += b * residual
+        determinant = aa * bb - ab * ab
+        if determinant <= max(aa * bb, 1) * 1e-12:
+            return None
+        dx = (bb * ar - ab * br) / determinant
+        dy = (aa * br - ab * ar) / determinant
+        if not all(math.isfinite(value) and abs(value) < 5 for value in (dx, dy)):
+            return None
+        point[0] += dx
+        point[1] += dy
+        if abs(dx) + abs(dy) < 1e-10:
+            break
+    rms = math.sqrt(sum((distance(point, known) - observed) ** 2 for known, observed in samples) / len(samples))
+    if rms > 100 or not -180 <= point[0] <= 180 or not -90 <= point[1] <= 90:
+        return None
+    return point
 
 
 @dataclass(frozen=True)
@@ -11,108 +186,243 @@ class NextRun:
     delay: float
 
 
-class AutosignModule:
-    def __init__(self, daemon, config):
-        self.daemon, self.config = daemon, config
-        self._session = None
-        self.service = AttendanceService(
-            daemon, config.username, self._attendance_adapter)
-        self.notifications = AttendanceNotifications(self.service.records, self.service.namespace,
-            daemon.state_dir, lambda: self.service.config)
-        self.service.notifications = self.notifications
-        for name, handler, options in (
-            ("start", self.start, {"durable": True}), ("stop", self.stop, {}),
-            ("status", self.status, {}), ("list", self.list, {}),
-            ("discover", self.discover, {}),
-            ("answer", self.answer, {"durable": True, "transient_fields": ("code",), "serial_group": "autosign"}),
-            ("history", self.history, {}),
-            ("check", self.check, {"mode": "job", "durable": True, "resumable": True,
-                                    "internal_only": True, "serial_group": "autosign"}),
-        ):
-            daemon.command_registry.register("autosign." + name, handler, **options)
+class AutosignAdapter:
+    def __init__(self, session):
+        self.http = CoursesHttpClient(session)
 
-    def _discard_session(self):
+    def rollcalls(self):
+        _, value = self.http.json("/api/radar/rollcalls")
+        return required_list(value, "rollcalls")
+
+    def rollcall_details(self, activity_id):
+        _, value = self.http.json(
+            f"/api/rollcall/{identifier(activity_id)}/"
+            "student_rollcalls",
+        )
+        return value
+
+    def number_code(self, activity_id):
+        value = self.rollcall_details(activity_id)
+        code = value.get("number_code")
+        if type(code) is int and 1000 <= code <= 9999:
+            return str(code)
+        return (
+            code
+            if isinstance(code, str)
+            and len(code) == 4
+            and all("0" <= char <= "9" for char in code)
+            else None
+        )
+
+    def rollcall_confirmed(self, activity_id):
+        return any(
+            str(row.get("rollcall_id")) == str(activity_id)
+            and rollcall_completed(row)
+            for row in self.rollcalls()
+        )
+
+    def _submit_rollcall(self, path, payload):
+        try:
+            status, raw, final_url = self.http.session.request(
+                COURSES + path,
+                method="PUT",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                allowed_statuses=(400, 401, 403, 409, 422),
+            )
+        except HTTPError as exc:
+            _raise_http_error(exc, "Rollcall request failed")
+        except (URLError, HTTPException) as exc:
+            raise RemoteError(
+                "Rollcall network request failed; "
+                "result must be verified"
+            ) from exc
+        if status == 401 or _is_login_redirect(final_url):
+            raise SessionExpired(
+                "Rollcall session expired; result must be verified")
+        if status == 403:
+            raise RemoteError(
+                "Rollcall request was rejected; result must be verified")
+        try:
+            value = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
+            raise RemoteError(
+                "Rollcall response could not be parsed; "
+                "result must be verified"
+            ) from exc
+        if not isinstance(value, dict):
+            raise RemoteError(
+                "Invalid rollcall response; result must be verified")
+        return {
+            "confirmed": (
+                status == 200 and rollcall_completed(value)
+            ),
+            "rejected": bool(value.get("error_code")),
+            "wrong_code": (
+                value.get("error_code") == "wrong_number_code"
+            ),
+            "out_of_scope": (
+                value.get("error_code") == "radar_out_of_scope"
+            ),
+            "distance": value.get(
+                "distance",
+                (value.get("data") or {}).get(
+                    "distance",
+                    (value.get("result") or {}).get("distance"),
+                ),
+            ),
+        }
+
+    def sign_number(self, activity_id, code):
+        return self._submit_rollcall(
+            f"/api/rollcall/{identifier(activity_id)}/"
+            "answer_number_rollcall",
+            {"deviceId": str(uuid.uuid4()), "numberCode": code},
+        )
+
+    def sign_radar(self, activity_id, point):
+        return self._submit_rollcall(
+            f"/api/rollcall/{identifier(activity_id)}/answer"
+            "?api_version=1.1.2",
+            {
+                "deviceId": str(uuid.uuid4()),
+                "longitude": point[0],
+                "latitude": point[1],
+                "speed": None,
+                "accuracy": 68,
+                "altitude": None,
+                "altitudeAccuracy": None,
+                "heading": None,
+            },
+        )
+
+
+class AutosignClient:
+    def __init__(self, session_factory, timeout, *, initial_session=None):
+        self.session_factory = session_factory
+        self.timeout = timeout
+        self._session = initial_session
+
+    def _adapter(self):
+        if self._session is None:
+            self._session = self.session_factory(self.timeout)
+        return AutosignAdapter(self._session)
+
+    def discard_session(self):
         session, self._session = self._session, None
         if session is not None:
             session.close()
 
-    def _attendance_adapter(self):
-        # AttendanceService's lock serializes all users of this private session.
-        if self._session is None:
-            self._session = self.daemon.zjuam.courses(self.config.timeout_seconds)
-        adapter = self.daemon.courses.attendance_adapter(session=self._session)
-        owner = self
+    def close(self):
+        self.discard_session()
 
-        class Session:
-            def __getattr__(self, name):
-                operation = getattr(adapter, name)
+    def _read(self, operation, *args):
+        try:
+            return getattr(self._adapter(), operation)(*args)
+        except SessionExpired:
+            self.discard_session()
+            raise
 
-                def invoke(*args, **kwargs):
-                    try:
-                        return operation(*args, **kwargs)
-                    except SessionExpired:
-                        owner._discard_session()
-                        raise
-                return invoke
+    def _write(self, operation, *args):
+        try:
+            return getattr(self._adapter(), operation)(*args)
+        except SessionExpired:
+            self.discard_session()
+            raise
 
-        return Session()
+    def activities(self):
+        return self._read("rollcalls")
+
+    def details(self, activity_id):
+        return self._read("rollcall_details", activity_id)
+
+    def code(self, activity_id):
+        return self._read("number_code", activity_id)
+
+    def confirmed(self, activity_id):
+        return self._read("rollcall_confirmed", activity_id)
+
+    def number(self, activity_id, code):
+        return self._write("sign_number", activity_id, code)
+
+    def radar(self, activity_id, point):
+        return self._write("sign_radar", activity_id, point)
+
+
+class AutosignService:
+    def __init__(
+        self,
+        daemon,
+        config,
+        *,
+        courses=None,
+        initial_session=None,
+    ):
+        self.daemon, self.config = daemon, config
+        self.courses = courses or daemon.courses
+        self.client = AutosignClient(
+            self.courses.new_session,
+            config.timeout_seconds,
+            initial_session=initial_session,
+        )
+        self.coordinator = AutosignCoordinator(
+            daemon, config.username, self.client)
+        self.notifications = AutosignNotifications(
+            self.coordinator.records,
+            self.coordinator.namespace,
+            daemon.state_dir,
+            lambda: self.coordinator.config,
+        )
+        self.coordinator.notifications = self.notifications
 
     def restore(self):
-        self.service.restore()
+        self.coordinator.restore()
         self.notifications.publish()
 
     def start(self, settings=None, interval=None, config=None):
         values = settings if settings is not None else config
         if interval is not None:
             values = {**(values or {}), "interval": interval}
-        return self.service.start(values)
+        return self.coordinator.start(values)
 
     def stop(self):
-        result = self.service.stop()
+        result = self.coordinator.stop()
         row = self.daemon.schedules.get("autosign")
         if row["current_task_id"]:
             self.daemon.tasks.cancel(row["current_task_id"])
         return result
 
     def status(self):
-        return self.service.status()
+        return self.coordinator.status()
 
     def list(self):
-        return self.service.activities()
+        return self.coordinator.activities()
 
     def discover(self):
-        self.service.check(read_only=True)
-        status = self.service.status()
-        return {**self.service.activities(), **status, "ok": status["error"] is None}
+        self.coordinator.check(read_only=True)
+        status = self.coordinator.status()
+        return {
+            **self.coordinator.activities(),
+            **status,
+            "ok": status["error"] is None,
+        }
 
     def answer(self, activity_id, code):
-        return self.service.answer(activity_id, code)
+        return self.coordinator.answer(activity_id, code)
 
     def history(self, date=None):
-        return self.service.history(date)
+        return self.coordinator.history(date)
 
     def check(self):
-        delay = self.service.check().delay
+        delay = self.coordinator.check().delay
         self.daemon.schedules.set_next_delay("autosign", delay)
-        return self.service.status()
+        return self.coordinator.status()
 
     def close(self):
-        self.service.shutdown()
-        with self.service.lock:
-            self._discard_session()
+        self.coordinator.shutdown()
+        with self.coordinator.lock:
+            self.client.close()
         self.notifications.close()
-
-
-"""One serialized attendance round. All writes are preceded by durable intent."""
-from datetime import datetime, timedelta, timezone
-import re
-import threading
-import uuid
-
-from zju_cli.backend.modules.courses import completed
-from zju_cli.shared.errors import AuthenticationError, ConfigError, InputError, SessionExpired
-from zju_cli.shared.attendance_config import validate_config, estimate_position
-
 SHANGHAI = timezone(timedelta(hours=8))
 
 
@@ -120,15 +430,17 @@ def now_text():
     return datetime.now(SHANGHAI).isoformat(timespec="seconds")
 
 
-class AttendanceService:
+# One serialized autosign round. All writes are preceded by durable intent.
+class AutosignCoordinator:
     TASK_ID = "autosign"
 
-    def __init__(self, daemon, username, adapter_factory, *, notifications=None, clock=now_text):
+    def __init__(self, daemon, username, client, *, notifications=None,
+                 clock=now_text):
         self.daemon, self.username = daemon, username
         self.records = RecordStore(daemon.state_dir / "scheduler.sqlite3")
         self.namespace = "autosign:" + username
         self.records.put("autosign", "owner", {"username": username})
-        self.adapter_factory, self.notifications, self.clock = adapter_factory, notifications, clock
+        self.client, self.notifications, self.clock = client, notifications, clock
         self.lock = threading.Lock()
         self.submission_gate = threading.Lock()
         self.stopping = threading.Event()
@@ -146,13 +458,20 @@ class AttendanceService:
         }
         if self.TASK_ID not in schedule_ids:
             self.daemon.schedules.create_internal(
-                "autosign.check",
+                "courses.autosign.check",
                 {},
                 self.config["interval"],
                 schedule_id=self.TASK_ID,
                 resume_on_restart=True,
             )
         else:
+            schedule = self.daemon.schedules.get(self.TASK_ID)
+            if schedule["command"] != "courses.autosign.check":
+                self.daemon.schedules.update_command(
+                    self.TASK_ID,
+                    "courses.autosign.check",
+                    {},
+                )
             self.daemon.schedules.set_resume_on_restart(
                 self.TASK_ID, True)
 
@@ -179,12 +498,12 @@ class AttendanceService:
     def start(self, config=None):
         with self.lock, self.submission_gate:
             if self.closing.is_set():
-                raise InputError("后台正在停止，无法启用签到")
+                raise InputError("Daemon is stopping; autosign cannot be enabled")
             if self._schedule_status()["version"] != 1:
-                raise ConfigError("未知 autosign 任务版本，无法恢复")
+                raise ConfigError("Unknown autosign task version")
             if config is not None:
                 if not isinstance(config, dict):
-                    raise ConfigError("autosign 配置必须为 JSON 对象")
+                    raise ConfigError("Autosign configuration must be a JSON object")
                 value = {**self.config, **config}
                 if isinstance(config.get("radar"), dict):
                     value["radar"] = {**self.config["radar"], **config["radar"]}
@@ -237,7 +556,7 @@ class AttendanceService:
             try:
                 self.notifications.publish(self.notices)
             except Exception:
-                # Delivery is best effort and can never change attendance outcome.
+                # Delivery is best effort and can never change sign-in outcome.
                 pass
         self.notices = []
 
@@ -262,11 +581,10 @@ class AttendanceService:
         return record
 
     def _discover(self):
-        adapter = self.adapter_factory()
+        adapter = self.client
         try:
             rows = adapter.activities()
         except SessionExpired:
-            adapter = self.adapter_factory()
             rows = adapter.activities()
         return adapter, rows
 
@@ -283,7 +601,10 @@ class AttendanceService:
                 for row in rows:
                     self._process(adapter, row, read_only=read_only)
                 if self.control.get("failures",0) >= 3:
-                    self._notice("recovered:"+str(self.control.get("fault_started")), "自动签到检查已恢复正常")
+                    self._notice(
+                        "recovered:" + str(self.control.get("fault_started")),
+                        "Autosign checks recovered",
+                    )
                 self.control.update(last_successful_check=self.clock(), failures=0, error=None)
                 self._save_control()
                 return NextRun(self.config["interval"])
@@ -296,7 +617,10 @@ class AttendanceService:
                 self.control.update(failures=failures, error=error)
                 self._save_control()
                 if failures >= 3:
-                    self._notice("fault:"+self.control["fault_started"], "自动签到持续检查失败："+error)
+                    self._notice(
+                        "fault:" + self.control["fault_started"],
+                        "Autosign checks keep failing: " + error,
+                    )
                 return NextRun(min(60,4*2**min(failures-1,4)))
             finally:
                 self._publish()
@@ -305,7 +629,7 @@ class AttendanceService:
     def _process(self, adapter, row, *, read_only):
         activity_id = str(row.get("rollcall_id", ""))
         if not re.fullmatch(r"[0-9]+",activity_id):
-            raise InputError("签到列表包含无效活动 ID")
+            raise InputError("Sign-in list contains an invalid activity ID")
         existing = self.records.get(self.namespace, activity_id)
         if existing and existing["state"] in {"success", "ended"}:
             return
@@ -409,14 +733,15 @@ class AttendanceService:
 
     def answer(self, activity_id, code):
         if not isinstance(code,str) or not re.fullmatch(r"[0-9]{4}",code):
-            raise InputError("签到码必须是四位数字")
+            raise InputError("Sign-in code must contain four digits")
         with self.lock:
             if (not self._schedule_status()["enabled"]
                     or self.stopping.is_set()):
-                raise InputError("请先显式开启 autosign")
+                raise InputError("Enable autosign explicitly first")
             record=self.records.get(self.namespace,str(activity_id))
             if not record or record["type"] != "number" or record["state"] != "waiting_input":
-                raise InputError("活动当前不在等待数字签到码状态")
+                raise InputError(
+                    "Activity is not waiting for a numeric sign-in code")
             try:
                 adapter,rows=self._discover()
                 row=next((r for r in rows if str(r.get("rollcall_id")) == str(activity_id)),None)
@@ -432,25 +757,8 @@ class AttendanceService:
                 return record
             finally:
                 self._publish()
-
-
-"""Bounded best-effort notification delivery and repairable JSONL export."""
-import base64
-import hashlib
-import hmac
-import json
-import os
-from pathlib import Path
-import queue
-import subprocess
-import threading
-import time
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
-from xml.sax.saxutils import escape
-
-
-class AttendanceNotifications:
+# Bounded best-effort notification delivery and repairable JSONL export.
+class AutosignNotifications:
     def __init__(self, records, namespace, directory, config, *, desktop=None, ding=None):
         self.records, self.namespace = records, namespace
         self.directory, self.config = Path(directory), config

@@ -5,7 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=ZJU_LOG_OUTPUT=stderr
 ExecStart=%h/.local/bin/zju --config %h/.config/zju-cli/.env daemon run
 Restart=on-failure
 TimeoutStopSec=120
