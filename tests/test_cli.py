@@ -36,16 +36,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual((task.command, task.target_command), ("task", "classroom.audio.download"))
         schedule = parser().parse_args(["schedules", "create", "courses.todos", "--interval", "30"])
         self.assertEqual((schedule.command, schedule.target_command), ("schedules", "courses.todos"))
-    def test_autosign_local_status_and_stop_need_no_credentials_or_start(self):
+    def test_autosign_read_only_commands_use_daemon_without_credentials(self):
         for command in ("status","stop","list","history"):
             with patch("zju_cli.frontend.cli.DaemonClient") as client, \
                  patch("zju_cli.frontend.cli.Settings.load") as load, \
-                 patch("zju_cli.frontend.cli._offline_autosign_view", return_value={"enabled":False}) as local, \
                  patch("sys.stdout",io.StringIO()):
-                client.return_value.status.return_value={"running":False}
+                client.return_value.call.return_value = {
+                    "enabled": False,
+                    "activities": [],
+                    "query_count": 0,
+                }
                 self.assertEqual(main(["autosign",command,"--json"]),0)
-                load.assert_not_called();client.return_value.call.assert_not_called()
-                self.assertEqual(local.call_args.args[0],command)
+                load.assert_not_called()
+                client.return_value.status.assert_not_called()
+                client.return_value.call.assert_called_once_with({
+                    "command": "courses.autosign." + command,
+                    "parameters": {},
+                })
 
     def test_autosign_answer_is_not_retried_and_invalid_date_rejected(self):
         with patch("zju_cli.frontend.cli.Settings.load",return_value=__import__('zju_cli.shared.config',fromlist=['Settings']).Settings("user","password")), \

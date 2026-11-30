@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import dataclass
 import json
 import math
 import os
-import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -698,92 +696,6 @@ def run(args):
     raise InputError("Unknown command")
 
 
-def _autosign_schedule(database, *, enabled=None):
-    if not database.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(database)) as db, db:
-            row = db.execute(
-                "SELECT document FROM schedules WHERE id=?",
-                ("autosign",),
-            ).fetchone()
-            if row is None:
-                return None
-            document = json.loads(row[0])
-            if enabled is not None:
-                document["enabled"] = bool(enabled)
-                db.execute(
-                    "UPDATE schedules SET document=? WHERE id=?",
-                    (json.dumps(document, allow_nan=False), "autosign"),
-                )
-            return document
-    except (OSError, sqlite3.Error, ValueError, TypeError):
-        return None
-
-
-def _offline_autosign_view(command, parameters=None):
-    """Local queries and disabling do not start a daemon or require credentials."""
-    from zju_cli.shared.records import RecordStore
-
-    state_database = default_data_dir()
-    tasks_database = state_database / "tasks.sqlite3"
-    database = state_database / "scheduler.sqlite3"
-    empty = {
-        "enabled": False,
-        "running": False,
-        "last_successful_check": None,
-        "next_check": None,
-        "error": None,
-    }
-    if not database.is_file():
-        if command == "history":
-            return {"query_count": 0, "events": []}
-        if command == "list":
-            return {"activities": []}
-        return empty
-    records = RecordStore(database)
-    owner = records.get("autosign", "owner")
-    if not owner:
-        if command == "history":
-            return {"query_count": 0, "events": []}
-        if command == "list":
-            return {"activities": []}
-        return empty
-    namespace = "autosign:" + owner["username"]
-    control = records.get(namespace, "control", {})
-    control.pop("enabled", None)
-    schedule = _autosign_schedule(tasks_database)
-    if command == "stop":
-        schedule = _autosign_schedule(tasks_database, enabled=False)
-        records.put(namespace, "control", control)
-    if command == "history":
-        date = (parameters or {}).get("date")
-        return {
-            "query_count": 0,
-            "events": [
-                event
-                for event in records.events(namespace)
-                if date is None or event["confirmed_at"].startswith(date)
-            ],
-        }
-    if command == "list":
-        return {
-            "activities": [
-                value
-                for key, value in records.items(namespace)
-                if key != "control"
-            ]
-        }
-    return {
-        **empty,
-        "enabled": bool(schedule and schedule.get("enabled")),
-        "last_successful_check": control.get("last_successful_check"),
-        "error": control.get("error"),
-        "failures": control.get("failures", 0),
-        "daemon_running": False,
-    }
-
-
 def run_autosign(args):
     command = args.autosign_command
     parameters = {}
@@ -809,16 +721,18 @@ def run_autosign(args):
                 raise InputError("Autosign configuration must be a JSON object")
             value["interval"] = args.interval
         parameters["config"] = value
-    read_only = command in {"status", "list", "history", "stop"}
-    settings = Settings("", "") if read_only else Settings.load(args.config, args.http_timeout)
+    uses_bound_account = command in {"status", "list", "history", "stop"}
+    settings = (
+        Settings("", "")
+        if uses_bound_account
+        else Settings.load(args.config, args.http_timeout)
+    )
     client = DaemonClient(settings)
     renderer = {
         "list": render_autosign_activities,
         "history": render_autosign_history,
     }.get(command, render_mapping)
-    if read_only and not client.status()["running"]:
-        return command_result(_offline_autosign_view(command, parameters), renderer)
-    if read_only:
+    if uses_bound_account:
         return command_result(client.call({
                 "command": "courses.autosign." + command,
                 "parameters": parameters,

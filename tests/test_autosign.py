@@ -22,7 +22,6 @@ from zju_cli.backend.command_registry import CommandRegistry
 from zju_cli.backend.modules.schedules import SchedulesModule
 from zju_cli.backend.modules.tasks import TasksModule
 from zju_cli.shared.records import RecordStore as JobRecords
-from zju_cli.frontend.cli import _offline_autosign_view as offline_view
 
 
 class AutosignRuntime(CommandRegistry):
@@ -385,17 +384,6 @@ class AutosignTests(unittest.TestCase):
         self.service.start();self.service.check();self.service.check()
         self.assertEqual(self.state()["state"],"success")
         self.adapter.number.assert_called_once()
-
-    def test_offline_status_history_and_stop(self):
-        self.service.start()
-        self.adapter.activities.return_value=[activity(status="on_call_fine")]
-        self.service.check();self.runtime.close()
-        with patch("zju_cli.frontend.cli.default_data_dir", return_value=Path(self.temporary.name)):
-            self.assertTrue(offline_view("status")["enabled"])
-            self.assertEqual(len(offline_view("history")["events"]),1)
-            self.assertEqual(offline_view("history",{"date":"2000-01-01"}),{"query_count":0,"events":[]})
-            self.assertFalse(offline_view("stop")["enabled"])
-
 
 class AutosignTransportTests(unittest.TestCase):
     def test_write_401_signals_expired_session(self):

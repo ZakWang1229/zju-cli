@@ -17,7 +17,7 @@ zju autosign stop                            # 持久禁用
 CLI 中的 `autosign.*` 子命令对应后台的 `courses.autosign.*`
 命令，签到查询、手动处理和自动检查都归属 Courses 站点。
 
-首次启用前应核对雷达地点配置，示例见 [autosign.example.json](autosign.example.json)。不设置 Windows 启动项；后台以后每次启动都会恢复曾显式启用的 autosign。`status/list/history/stop` 在后台未运行时直接使用本地记录，无需学校凭据；`discover` 是只读操作，不改变启用状态。后台已在运行时使用它绑定的主账号。
+首次启用前应核对雷达地点配置，示例见 [autosign.example.json](autosign.example.json)。不设置 Windows 启动项；后台以后每次启动都会恢复曾显式启用的 autosign。`status/list/history/stop` 也通过 daemon 查询或修改状态，不使用本地查询捷径；后台未运行时直接报错。`discover` 是只读操作，不改变启用状态。后台始终使用启动时绑定的主账号。
 
 默认每轮结束后等待 4 秒，不重叠、不积压；查询失败按 4、8、16、32、60 秒退避，恢复后使用配置间隔。数字码仅来自查询接口或显式 `answer`，没有枚举或批量试码。雷达依次使用配置地点、去重后的候选点及有足够距离反馈时的估计点，单活动有提交次数上限；距离不足、明确拒绝或尝试用尽时保留结束原因。默认地点沿用原脚本东一教学楼，默认候选点沿用原脚本列表。
 
@@ -25,9 +25,9 @@ CLI 中的 `autosign.*` 子命令对应后台的 `courses.autosign.*`
 
 状态存于用户私有状态目录的 `scheduler.sqlite3`，按账号与活动 ID 去重；按北京时间导出 `autosign-YYYY-MM-DD.jsonl`。数据库是来源，导出失败可在后续检查或后台启动时补写；日志、通知失败不会触发再次签到。完成记录不含签到码、精确位置或原始响应。Windows 默认尝试桌面通知，不可用则保留本地记录；其他系统只保留本地日志。可将 `desktop` 设为 false。钉钉默认禁用，需在 JSON 配置中提供 `dingtalk: {"webhook": "https://oapi.dingtalk.com/robot/send?access_token=...", "secret": "可选加签密钥"}`；请保护该配置文件。通知在独立有界队列内执行，超时由 `notification_timeout` 控制（最多 30 秒）。
 
-`autosign status` 的 `running` 表示当前是否在检查或处理输入；后台离线时启用意图仍可为 true，下次后台启动恢复。该功能不占音频下载并发槽位。
+`autosign status` 的 `running` 表示当前是否在检查或处理输入。退出后台不会丢失已保存的启用意图，下次启动仍会恢复。该功能不占音频下载并发槽位。
 
-`autosign history` 同时输出 `query_count`：本次后台启动以来执行的检查轮数（包括失败和手动 discover，同一轮内部认证重试不重复计数）。日期筛选仅影响历史事件；后台重启归零，离线显示 0，停止再开启 autosign 不清零。
+`autosign history` 同时输出 `query_count`：本次后台启动以来执行的检查轮数（包括失败和手动 discover，同一轮内部认证重试不重复计数）。日期筛选仅影响历史事件；后台重启归零，停止再开启 autosign 不清零。
 
 CLI 不创建隐藏后台，也不管理 Windows 登录启动项。需要常驻时应由 systemd、Windows 任务计划程序或其他进程管理器运行 `zju daemon run`，并由该管理器负责重启、日志和资源回收。
 
