@@ -1,4 +1,5 @@
 import os
+import hashlib
 import json
 import logging
 import math
@@ -365,29 +366,17 @@ def schedule(cmc, start, end):
 
 
 def playback_url(cmc, sub_id, course_id):
-    session, _ = cmc
+    session, user_id = cmc
+    # The catalogue contains storage URLs, not the CDN-authorized player URLs.
     _, data = _json_request(
         session,
-        YJAPI
-        + "/courseapi/v2/course/catalogue?"
-        + urlencode({"course_id": course_id})
+        YJAPI + "/courseapi/v3/portal-home-setting/get-sub-info?"
+        + urlencode({"course_id": course_id, "sub_id": sub_id}),
     )
-    result = data.get("result")
-    payload = result.get("data") if isinstance(result, dict) else None
-    items = payload.get("item") if isinstance(payload, dict) else payload
-    if not isinstance(items, list):
-        raise RemoteError("Invalid replay directory response")
-    item = next(
-        (
-            row
-            for row in items
-            if isinstance(row, dict) and str(row.get("sub_id")) == sub_id
-        ),
-        None,
-    )
-    if item is None:
-        raise RemoteError("Replay record not found for this lesson")
-    content = item.get("content")
+    detail = data.get("data")
+    if data.get("code") != 0 or not isinstance(detail, dict):
+        raise RemoteError("Replay details are unavailable or access was denied")
+    content = detail.get("content")
     if isinstance(content, str):
         try:
             content = json.loads(content)
@@ -401,7 +390,17 @@ def playback_url(cmc, sub_id, course_id):
     )
     if not isinstance(url, str) or urlsplit(url).scheme not in {"http", "https"}:
         raise RemoteError("No valid replay URL is available for this lesson")
-    return url
+    # Match the web player's OPEN_PLAY_AUTH parameter. CDN auth_key alone is
+    # insufficient. Keep the returned CDN signature intact; never log this URL.
+    tenant_id = detail.get("tenant_code")
+    if user_id is None or tenant_id is None:
+        raise RemoteError("Replay authorization is missing user or tenant identity")
+    timestamp = str(int(time.time()))
+    signature = hashlib.md5(
+        (urlsplit(url).path + str(user_id) + str(tenant_id) + timestamp).encode("utf-8")
+    ).hexdigest()
+    separator = "&" if "?" in url else "?"
+    return url + separator + "t=" + str(user_id) + "-" + timestamp + "-" + signature
 
 
 AUDIO_FORMATS = {".m4a", ".aac", ".mp4", ".mka", ".ogg", ".mp3", ".wav"}

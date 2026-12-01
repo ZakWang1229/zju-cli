@@ -228,7 +228,9 @@ class SchedulesModule:
                 elif row["current_task_id"]:
                     task = self.daemon.tasks.get(row["current_task_id"])
                     if task["state"] == "interrupted":
-                        if row["enabled"] and row.get("resume_on_restart", False):
+                        if (row["enabled"] and row.get("resume_on_restart", False)
+                                and spec.resumable and task["durable"]
+                                and task["version"] == spec.version):
                             self.daemon.tasks.resume(task["id"])
                         else:
                             row.update(enabled=False, error="interrupted_round")

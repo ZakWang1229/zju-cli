@@ -1,4 +1,5 @@
 import io
+import hashlib
 import json
 import tempfile
 import unittest
@@ -202,9 +203,29 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(self.courses.retract("42")["ok"])
         self.assertEqual(self.session.json.call_args.kwargs["method"], "PUT")
 
+    def test_replay_uses_player_details_and_preserves_cdn_signature(self):
+        url = "https://vod.cmc.zju.edu.cn/pdefault/lesson.mp4?auth_key=cdn-signed"
+        self.session.json.return_value = (200, {"code": 0, "data": {
+            "tenant_code": "112", "content": {"save_playback": {"contents": url}}
+        }}, "https://yjapi.cmc.zju.edu.cn/result")
+        with patch("zju_cli.backend.modules.classroom.time.time", return_value=1700000000):
+            result = self.classroom.playback_url("42", "1")
+        signature = hashlib.md5(b"/pdefault/lesson.mp4user-11121700000000").hexdigest()
+        self.assertEqual(result, url + "&t=user-1-1700000000-" + signature)
+        requested = urlsplit(self.session.json.call_args.args[0])
+        self.assertEqual(requested.path, "/courseapi/v3/portal-home-setting/get-sub-info")
+        self.assertEqual(parse_qs(requested.query), {"course_id": ["1"], "sub_id": ["42"]})
+
+    def test_replay_permission_failure_does_not_fall_back_to_storage_url(self):
+        self.session.json.return_value = (200, {"code": 403, "data": None},
+                                          "https://yjapi.cmc.zju.edu.cn/result")
+        with self.assertRaises(RemoteError):
+            self.classroom.playback_url("42", "1")
+        self.session.json.assert_called_once()
+
     def test_failed_audio_preserves_existing_target(self):
-        self.session.json.return_value = (200, {"result": {"data": {"item": [
-            {"sub_id": "42", "content": json.dumps({"save_playback": {"contents": "https://video.example/file.mp4"}})}]}}},
+        self.session.json.return_value = (200, {"code": 0, "data": {"tenant_code": "112",
+            "content": json.dumps({"save_playback": {"contents": "https://video.example/file.mp4"}})}},
             "https://yjapi.cmc.zju.edu.cn/result")
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "lesson.m4a"

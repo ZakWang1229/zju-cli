@@ -156,26 +156,24 @@ class CoursesModule:
             self._read,
             check=lambda: daemon.task.check_cancelled(),
         )
-        self.initial_session = None
+        self._session_seed = None
         self.autosign_service = None
         try:
             seed = getattr(daemon, "cas_seed", None)
             if seed is not None:
                 initial = seed.clone(config.timeout_seconds)
                 try:
-                    self.initial_session = _login_courses_session(initial)
+                    self._session_seed = _login_courses_session(initial)
                 except BaseException:
                     initial.close()
                     raise
-                self._local.session = self.initial_session
-                self._sessions.add(self.initial_session)
             self.autosign_service = AutosignService(
                 daemon,
                 config,
                 courses=self,
                 initial_session=(
-                    self.initial_session.clone()
-                    if self.initial_session is not None else None
+                    self._session_seed.clone()
+                    if self._session_seed is not None else None
                 ),
             )
             register_commands(self)
@@ -204,13 +202,23 @@ class CoursesModule:
         )
 
     def _courses_session(self, *, refresh=False):
-        current = getattr(self._local, "session", None)
-        if current is None or refresh:
-            self._local.session = self._open_session(
-                self.config.timeout_seconds)
-            with self._lock:
+        with self._lock:
+            current = getattr(self._local, "session", None)
+            source = getattr(self._local, "source", None)
+            # Each thread owns its cookie jar. Only a failure from the
+            # current seed requires another login.
+            if self._session_seed is None or (refresh and source is self._session_seed):
+                replacement = self._open_session(self.config.timeout_seconds)
+                previous, self._session_seed = self._session_seed, replacement
+                if previous is not None:
+                    previous.close()
+            if current is None or source is not self._session_seed:
+                self._local.session = self._session_seed.clone()
+                self._local.source = self._session_seed
                 self._sessions.add(self._local.session)
-        return self._local.session
+                if current is not None:
+                    current.close()
+            return self._local.session
 
     def _read(self, operation):
         try:
@@ -231,5 +239,8 @@ class CoursesModule:
         with self._lock:
             sessions = list(self._sessions)
             self._sessions.clear()
+            seed, self._session_seed = self._session_seed, None
+        if seed is not None:
+            seed.close()
         for session in sessions:
             session.close()

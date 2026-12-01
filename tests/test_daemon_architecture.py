@@ -240,10 +240,10 @@ class DaemonArchitectureTests(unittest.TestCase):
                     AutosignAdapter(session).rollcall_details("42"),
                     {"status": "on_call"},
                 )
-                session.json.return_value = (200, {"result": {"data": {"item": [
-                    {"sub_id": "42", "content": {"playback": {"url": "https://media.test/audio"}}}]}}},
+                session.json.return_value = (200, {"code": 0, "data": {"tenant_code": "112",
+                    "content": {"playback": {"url": "https://media.test/audio"}}}},
                     "https://yjapi.cmc.zju.edu.cn/api")
-                self.assertEqual(daemon.classroom.playback_url("42", "1", session=session), "https://media.test/audio")
+                self.assertTrue(daemon.classroom.playback_url("42", "1", session=session).startswith("https://media.test/audio?t="))
                 daemon.zjuam.manager.new_session.assert_called_once()
             finally:
                 daemon.close()

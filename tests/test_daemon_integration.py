@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import threading
 import unittest
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 from zju_cli.backend.daemon import Daemon
 from zju_cli.backend.modules.courses import CoursesAdapter
 from zju_cli.shared.config import Settings
-from zju_cli.shared.errors import BusyError
+from zju_cli.shared.errors import BusyError, SessionExpired
 from zju_cli.backend.modules.classroom import extract_audio
 
 
@@ -75,6 +76,35 @@ def run_task(app, command, parameters):
 
 
 class DaemonIntegrationTests(unittest.TestCase):
+    def test_courses_threads_share_login_and_refresh_expired_seed_once(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        with patch("zju_cli.backend.daemon.discover_plugins", return_value=[]):
+            app = make_daemon(directory)
+        self.addCleanup(app.close)
+        courses = app.courses
+        attempted = threading.Barrier(2, timeout=3)
+
+        def request():
+            seen = []
+
+            def read(session):
+                seen.append(session)
+                if len(seen) == 1:
+                    attempted.wait()
+                    raise SessionExpired("expired Courses session")
+                return seen
+
+            return courses._read(read)
+
+        with patch.object(
+            courses, "_open_session", wraps=courses._open_session,
+        ) as login, ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [executor.submit(request) for _ in range(2)]
+            first, second = [request.result(timeout=5) for request in requests]
+
+        self.assertEqual(login.call_count, 1)
+        self.assertEqual(len({id(session.cookies) for session in first + second}), 4)
+
     def test_audio_conflict_preserves_target_and_allows_export(self):
         with tempfile.TemporaryDirectory() as temporary:
             app = make_daemon(temporary)
